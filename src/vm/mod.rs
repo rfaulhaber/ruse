@@ -582,8 +582,8 @@ impl Vm {
                 // collects, and the cells are rooted through the open list (and then the
                 // closure) before the next safepoint can run.
                 let mut upvals = Vec::with_capacity(child.upvals.len());
-                for i in 0..child.upvals.len() {
-                    let cell = match child.upvals[i] {
+                for desc in &child.upvals {
+                    let cell = match *desc {
                         UpvalDesc::ParentLocal(reg) => {
                             self.find_or_open_cell(base + usize::from(reg))
                         }
