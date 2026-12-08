@@ -14,11 +14,11 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # setup-rust-toolchain reads rust-toolchain.toml, so the pinned version and its
       # components are declared in exactly one place. It also handles caching, so no
       # separate rust-cache step is needed.
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
       - uses: taiki-e/install-action@nextest
 
       - name: Check
@@ -38,8 +38,8 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -57,7 +57,7 @@ jobs:
     name: Miri
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Miri needs nightly, which rust-toolchain.toml cannot provide. The channel is pinned
       # in nightly-toolchain.toml so an upstream nightly regression cannot fail this job on
@@ -70,7 +70,7 @@ jobs:
           test -n "$channel" || { echo "no channel in nightly-toolchain.toml"; exit 1; }
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           # Overrides rust-toolchain.toml, which pins the stable channel this crate builds on.
           toolchain: ${{ steps.nightly.outputs.channel }}
@@ -97,8 +97,8 @@ jobs:
     name: Rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
 
       - name: Rustfmt
         run: cargo fmt --all -- --check
@@ -114,8 +114,8 @@ jobs:
     # waits up to ten seconds for it.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
 
       - name: Install chibi-scheme
         run: sudo apt-get update && sudo apt-get install -y chibi-scheme
