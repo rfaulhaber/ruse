@@ -399,10 +399,6 @@ mod tests {
             Num::rational(1.into(), 3.into()).unwrap().inexact(),
             Num::flo(1.0 / 3.0)
         );
-        assert_eq!(
-            Num::int(BigInt::from(2).pow(1024)).inexact(),
-            Num::flo(f64::INFINITY)
-        );
         assert_eq!(Num::int(1).inexact(), Num::flo(1.0));
         assert_eq!(
             Num::rational(1.into(), 2.into()).unwrap().to_f64(),
@@ -413,6 +409,17 @@ mod tests {
                 .unwrap()
                 .to_f64(),
             None
+        );
+    }
+
+    // `num-bigint` scales the top 64 bits by `2f64.powi(exponent)`. Miri perturbs `powi` by
+    // a few ulps, which leaves 2^1024 just under `f64::MAX` instead of overflowing.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_integer_past_the_flonum_range_is_infinite() {
+        assert_eq!(
+            Num::int(BigInt::from(2).pow(1024)).inexact(),
+            Num::flo(f64::INFINITY)
         );
     }
 }

@@ -308,8 +308,9 @@ interpreted), and the test that deliberately `mem::forget`s a pin scope is
 `#[cfg_attr(miri, ignore)]` because Miri's leak checker is correct to flag it. Four
 `num::transcend` tests are ignored too: Miri perturbs the results of float transcendentals
 (`-Zmiri-deterministic-floats` is not in use), so bitwise assertions on `sin`, `exp` or
-`acosh` outputs cannot hold under it. The at-cap `#e1e100000` parse test is ignored
-because interpreted it takes minutes.
+`acosh` outputs cannot hold under it. The `num` test that 2^1024 converts to `+inf.0` is
+ignored for the same reason: `num-bigint` scales by `powi`, which Miri perturbs as well.
+The at-cap `#e1e100000` parse test is ignored because interpreted it takes minutes.
 
 ### Nix Integration
 - `nix develop` - Enter development shell with all dependencies
