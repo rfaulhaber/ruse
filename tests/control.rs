@@ -9,7 +9,10 @@
 mod support;
 use support::*;
 
-use ruse::{RuseError, Vm, VmErrorKind};
+use std::rc::Rc;
+
+use ruse::rt::prims::NativeCtx;
+use ruse::{Insn, Op, Proto, RuseError, Value, Vm, VmError, VmErrorKind};
 
 fn fixnums(vm: &Vm) -> Vec<i64> {
     vm.last_values()
@@ -520,4 +523,152 @@ fn mondo_bizarro_prints_11213() {
          (mondo-bizarro)",
     );
     assert_eq!(sink.text(), "11213");
+}
+
+const NOTE: &str = "(define log '()) (define (note x) (set! log (cons x log)))";
+
+fn internal_fault(_: &mut NativeCtx<'_>, _: &[Value]) -> Result<Value, VmError> {
+    Err(VmError::new(VmErrorKind::Internal {
+        detail: "test".to_string(),
+    }))
+}
+
+#[test]
+fn after_thunks_run_when_an_evaluation_fails() {
+    let mut vm = vm();
+    eval(&mut vm, NOTE);
+    // The inner after thunk fails too: the outer one still runs, and the first error is the
+    // one reported.
+    let e = eval_err(
+        &mut vm,
+        "(dynamic-wind (lambda () (note 'in1))
+           (lambda () (dynamic-wind (lambda () (note 'in2))
+                        (lambda () (car '()))
+                        (lambda () (note 'out2) (vector-ref (make-vector 1 0) 5))))
+           (lambda () (note 'out1)))",
+    );
+    assert!(matches!(
+        vm_kind(&e),
+        VmErrorKind::WrongType { op: "car", .. }
+    ));
+    assert_eq!(show(&mut vm, "(reverse log)"), "(in1 in2 out2 out1)");
+    // An error that handlers are never offered unwinds the same way.
+    vm.register_native("internal-fault", 0, Some(0), internal_fault);
+    let e = eval_err(
+        &mut vm,
+        "(dynamic-wind (lambda () #f) (lambda () (internal-fault)) (lambda () (note 'fault-out)))",
+    );
+    assert!(matches!(vm_kind(&e), VmErrorKind::Internal { .. }));
+    assert_eq!(show(&mut vm, "(car log)"), "fault-out");
+    // Nothing stays wound for the next evaluation.
+    assert_eq!(
+        show(
+            &mut vm,
+            "(dynamic-wind (lambda () #f) (lambda () 'fine) (lambda () #f))"
+        ),
+        "fine"
+    );
+}
+
+#[test]
+fn a_failed_evaluation_leaves_no_values_even_when_unwinding_finishes_another() {
+    let mut vm = vm();
+    eval(&mut vm, "(values 1 2)");
+    eval_err(&mut vm, "(car '())");
+    assert!(vm.last_values().is_empty());
+    // An after thunk that invokes a continuation of an earlier evaluation runs it to
+    // completion, and the failed evaluation still reports its own error and no values.
+    eval(&mut vm, "(define k #f)");
+    assert_eq!(
+        show(&mut vm, "(+ 1 (call/cc (lambda (c) (set! k c) 1)))"),
+        "2"
+    );
+    let e = eval_err(
+        &mut vm,
+        "(dynamic-wind (lambda () #f) (lambda () (car '())) (lambda () (k 5)))",
+    );
+    assert!(matches!(
+        vm_kind(&e),
+        VmErrorKind::WrongType { op: "car", .. }
+    ));
+    assert!(vm.last_values().is_empty());
+    assert_eq!(show(&mut vm, "(+ 1 1)"), "2");
+}
+
+#[test]
+fn popping_an_empty_wind_list_is_a_rejection() {
+    let proto = Proto {
+        code: vec![
+            Insn::iabc(Op::WindPop, 0, 0, 0),
+            Insn::iabc(Op::Return1, 0, 0, 0),
+        ],
+        max_window: 1,
+        ..Proto::default()
+    };
+    let e = vm().execute(Rc::new(proto)).unwrap_err();
+    assert_eq!(
+        e.kind,
+        VmErrorKind::Rejected {
+            message: "WINDPOP with nothing to pop".to_string()
+        }
+    );
+}
+
+#[test]
+fn dynamic_wind_orders_its_thunks() {
+    for (src, want) in [
+        (
+            "(dynamic-wind (lambda () (note 'in)) (lambda () (note 'body)) (lambda () (note 'out))) (reverse log)",
+            "(in body out)",
+        ),
+        (
+            "(call-with-values (lambda () (dynamic-wind (lambda () #f) (lambda () (values 1 2)) (lambda () #f))) list)",
+            "(1 2)",
+        ),
+        // Escaping leaves the extents innermost first.
+        (
+            "(call/cc (lambda (k) (dynamic-wind (lambda () (note 'in1)) \
+               (lambda () (dynamic-wind (lambda () (note 'in2)) (lambda () (k 'x)) (lambda () (note 'out2)))) \
+               (lambda () (note 'out1))))) (reverse log)",
+            "(in1 in2 out2 out1)",
+        ),
+        // R7RS §6.10: re-entering an extent runs its before thunk again.
+        (
+            "(let ((path '()) (c #f)) \
+               (let ((add (lambda (s) (set! path (cons s path))))) \
+                 (dynamic-wind (lambda () (add 'connect)) \
+                               (lambda () (add (call/cc (lambda (c0) (set! c c0) 'talk1)))) \
+                               (lambda () (add 'disconnect))) \
+                 (if (< (length path) 4) (c 'talk2) (reverse path))))",
+            "(connect talk1 disconnect connect talk2 disconnect)",
+        ),
+        // A continuation captured in a before thunk lies outside the extent, so re-entering
+        // it enters the whole extent again.
+        (
+            "(define k #f) (define n 0) \
+             (define (run) \
+               (dynamic-wind (lambda () (call/cc (lambda (c) (if (not k) (set! k c)))) (note 'before)) \
+                             (lambda () (note 'body)) \
+                             (lambda () (note 'after))) \
+               (set! n (+ n 1)) (if (< n 2) (k #f)) (reverse log)) \
+             (run)",
+            "(before body after before body after)",
+        ),
+        // One captured in an after thunk belongs to the outer extent too: re-entering it
+        // finishes the thunk without running the before thunk again.
+        (
+            "(define k #f) (define n 0) \
+             (define (run) \
+               (dynamic-wind (lambda () (note 'before)) \
+                             (lambda () (note 'body)) \
+                             (lambda () (call/cc (lambda (c) (if (not k) (set! k c)))) (note 'after))) \
+               (set! n (+ n 1)) (if (< n 2) (k #f)) (reverse log)) \
+             (run)",
+            "(before body after after)",
+        ),
+    ] {
+        let mut vm = vm();
+        eval(&mut vm, NOTE);
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
 }

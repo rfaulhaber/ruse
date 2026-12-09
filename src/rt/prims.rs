@@ -26,11 +26,14 @@ use crate::value::object::UpvalueCell;
 use crate::vm::error::{VmError, VmErrorKind};
 use crate::vm::globals::{Globals, alias};
 
-/// What a native runs against: the heap, the VM's output sink, and the global table.
+/// What a native runs against: the heap, the VM's output sink, the global table, and the
+/// wind and handler lists, which only the prelude's private natives touch.
 pub struct NativeCtx<'a> {
     pub heap: &'a mut Heap,
     pub out: &'a mut dyn Write,
     pub globals: &'a mut Globals,
+    pub winds: &'a mut Value,
+    pub handlers: &'a mut Value,
 }
 
 /// A native primitive: a plain function pointer, so the table stays `Copy`-cheap and a
@@ -188,7 +191,10 @@ pub fn install(prims: &mut PrimTable, heap: &mut Heap, globals: &mut Globals) {
     let cells = cell_defs
         .iter()
         .map(|&(name, min, max, func)| (name, min, max, NativeImpl::One(func)));
-    for (name, min, max, func) in one.chain(many).chain(lists).chain(cells) {
+    let dynamics = rt::dynamic::DEFS
+        .iter()
+        .map(|&(name, min, max, func)| (name, min, max, NativeImpl::One(func)));
+    for (name, min, max, func) in one.chain(many).chain(lists).chain(cells).chain(dynamics) {
         let index = prims.register(PrimDef {
             name: name.to_string(),
             min_args: min,
@@ -557,11 +563,14 @@ mod tests {
         args: &[Value],
     ) -> Result<Value, VmError> {
         let mut sink = Vec::new();
+        let (mut winds, mut handlers) = (Value::NIL, Value::NIL);
         let (_, def) = prims.lookup(name).expect("prim registered");
         let mut ctx = NativeCtx {
             heap,
             out: &mut sink,
             globals,
+            winds: &mut winds,
+            handlers: &mut handlers,
         };
         let NativeImpl::One(func) = def.func else {
             panic!("{name} returns several values");
@@ -713,6 +722,7 @@ mod tests {
     fn display_and_write_reach_the_sink() {
         let (prims, mut heap, mut globals) = boot();
         let mut sink = Vec::new();
+        let (mut winds, mut handlers) = (Value::NIL, Value::NIL);
         let s = heap.string("hi\n");
         {
             let (_, def) = prims.lookup("write").expect("write");
@@ -720,6 +730,8 @@ mod tests {
                 heap: &mut heap,
                 out: &mut sink,
                 globals: &mut globals,
+                winds: &mut winds,
+                handlers: &mut handlers,
             };
             let NativeImpl::One(func) = def.func else {
                 panic!("write returns several values");

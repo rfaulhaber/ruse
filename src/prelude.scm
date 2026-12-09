@@ -54,13 +54,73 @@
             (if #f #f)
             (begin (apply f (%cars lists)) (loop (%cdrs lists)))))))
 
+(define (%drop l n) (if (= n 0) l (%drop (cdr l) (- n 1))))
+
+;; The longest tail two wind lists share, by identity.
+(define (%common-tail a b)
+  (let ((la (length a)) (lb (length b)))
+    (let loop ((a (if (> la lb) (%drop a (- la lb)) a))
+               (b (if (> lb la) (%drop b (- lb la)) b)))
+      (if (eq? a b) a (loop (cdr a) (cdr b))))))
+
+;; Leave extents innermost first. A record comes off the wind list before its after thunk
+;; runs, so a continuation captured in the thunk belongs to the outer extent.
+(define (%unwind-to! base)
+  (let ((winds (%winds)))
+    (if (not (eq? winds base))
+        (begin
+          (%set-winds! (cdr winds))
+          (%set-handlers! (cddr (car winds)))
+          ((cadr (car winds)))
+          (%unwind-to! base)))))
+
+;; Enter extents outermost first. A before thunk runs outside its own extent.
+(define (%rewind-from! base target)
+  (if (not (eq? target base))
+      (begin
+        (%rewind-from! base (cdr target))
+        (%set-handlers! (cddr (car target)))
+        ((car (car target)))
+        (%set-winds! target))))
+
+(define (%rewind! target)
+  (let ((base (%common-tail (%winds) target)))
+    (%unwind-to! base)
+    (%rewind-from! base target)))
+
 ;; The user holds only the wrapper, never the continuation itself. Calling it never
 ;; returns, so the VM discards the caller's stack instead of keeping frames nothing can
-;; return into.
+;; return into, and the thunks of the extents it leaves and enters run with the whole frame
+;; budget. The wind list is read here, at capture, so the wrapper rewinds to the extent the
+;; continuation belongs to.
 (define (call-with-current-continuation proc)
-  (let ((k (%capture)))
+  (let ((k (%capture))
+        (winds (%winds)))
     (proc (lambda results
             (%never-returns)
+            (%rewind! winds)
             (%apply k results)))))
 
 (define call/cc call-with-current-continuation)
+
+;; A wind record is (before after . handlers-at-entry).
+(define (dynamic-wind before thunk after)
+  (before)
+  (%wind-push before after)
+  (call-with-values thunk
+    (lambda results
+      (%wind-pop)
+      (after)
+      (apply values results))))
+
+;; Run every pending after thunk of a dead evaluation with no handler installed. A record
+;; is removed before its thunk runs, so a thunk that fails is skipped by the next run.
+(define (%unwind-all)
+  (let ((winds (%winds)))
+    (if (null? winds)
+        (values)
+        (begin
+          (%set-winds! (cdr winds))
+          (%set-handlers! '())
+          ((cadr (car winds)))
+          (%unwind-all)))))

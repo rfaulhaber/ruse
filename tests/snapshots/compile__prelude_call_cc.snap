@@ -1,0 +1,23 @@
+---
+source: tests/compile.rs
+expression: "disassemble(vm.heap(), &closure.proto)"
+---
+; proto call-with-current-continuation: nparams=1 has_rest=false window=6 consts=1 upvals=0 protos=1
+0000  CAPTURECC   r2
+0001  GETGLOBAL   r4, k0                ;  %winds
+0002  CALL        r4, 1, 2              ; 0 args, 1 result
+0003  MOVE        r3, r4
+0004  MOVE        r4, r0
+0005  CLOSURE     r5, p0
+0006  TAILCALL    r4, 2                 ; 1 arg
+
+; proto call-with-current-continuation.p0: nparams=0 has_rest=true never_returns window=5 consts=1 upvals=2 protos=0
+;   u0 <- parent local r3
+;   u1 <- parent local r2
+0000  GETGLOBAL   r3, k0                ;  %rewind!
+0001  GETUPVAL    r4, u0
+0002  CALL        r3, 2, 1              ; 1 arg, 0 results
+0003  GETUPVAL    r2, u1
+0004  MOVE        r3, r0
+0005  APPLY       r2, 2                 ; 1 arg, last spread, all results
+0006  TAILCALL    r2, 0                 ; varargs

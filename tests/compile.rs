@@ -12,6 +12,7 @@
 
 use ruse::bytecode::verify;
 use ruse::disasm::disassemble;
+use ruse::value::object::Closure;
 use ruse::{Parser, Vm};
 
 /// Every snapshotted snippet, in one place so the verifier test walks the same list.
@@ -125,6 +126,20 @@ fn division_redefinition_revokes_the_inline_licence() {
     insta::assert_snapshot!("div_pristine", compile_text(&mut vm, "(/ 6 4)"));
     vm.eval_str("(define / -)").unwrap();
     insta::assert_snapshot!("div_redefined", compile_text(&mut vm, "(/ 6 4)"));
+}
+
+/// The prelude's control procedures, listed from the closures a fresh VM binds.
+#[test]
+fn prelude_listings() {
+    let mut vm = Vm::with_output(Box::new(Vec::new()));
+    for (snapshot, name) in [
+        ("prelude_dynamic_wind", "dynamic-wind"),
+        ("prelude_call_cc", "call-with-current-continuation"),
+    ] {
+        let closure = vm.global(name).unwrap();
+        let closure = vm.heap().get::<Closure>(closure).unwrap();
+        insta::assert_snapshot!(snapshot, disassemble(vm.heap(), &closure.proto));
+    }
 }
 
 /// A locally bound name shadows both keywords and primitives.

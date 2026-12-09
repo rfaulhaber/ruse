@@ -57,6 +57,15 @@
 //! after something can observe it in a heap cell, so a register a closure shares holds a
 //! value that is fixed from the moment the cell is made.
 //!
+//! # Dynamic state lives outside the stack
+//!
+//! The wind list and the handler list are Scheme lists in `VmState`, so they survive the
+//! stack being replaced, and every continuation carries both. The VM only reads and writes
+//! them (`WINDPUSH`, `WINDPOP` and the prelude's private natives); sequencing the `before`
+//! and `after` thunks is prelude code, because a native cannot call Scheme. An evaluation
+//! that ends in an error is torn down to an empty stack, then [`Vm::execute`] runs the
+//! prelude's `%unwind-all` on it, one run at a time, until no wind record is left.
+//!
 //! # Collection happens only at the safepoint
 //!
 //! The top of the dispatch loop is the one place a collection runs (`roots::safepoint`),
@@ -138,6 +147,10 @@ pub(crate) struct VmState {
     pub(crate) winds: Value,
     /// The exception handlers in effect, innermost first, as a Scheme list.
     pub(crate) handlers: Value,
+    /// The prelude's `%unwind-all` closure, which runs the pending `after` thunks of an
+    /// evaluation that died. Held here rather than looked up by name so a program's
+    /// definitions cannot change what unwinding does; `undefined` until boot ends.
+    pub(crate) unwind_all: Value,
     /// The previous top-level evaluation's values, kept rooted so an embedder-held
     /// [`Value`] from the last execution survives the next one's collections.
     pub(crate) last_results: Vec<Value>,
@@ -217,6 +230,7 @@ impl Vm {
                 open_top: None,
                 winds: Value::NIL,
                 handlers: Value::NIL,
+                unwind_all: Value::UNDEFINED,
                 last_results: Vec::new(),
                 compiled: None,
             },
@@ -245,6 +259,10 @@ impl Vm {
         }
         // The prelude's results are not the embedder's: a new VM has no last values.
         self.state.last_results.clear();
+        let unwind_all = self.heap.symbol(&globals::alias("%unwind-all"));
+        if let Some(closure) = self.state.globals.lookup_value(unwind_all) {
+            self.state.unwind_all = closure;
+        }
     }
 
     /// The heap values live in. Compilation allocates constants here.
@@ -460,14 +478,14 @@ impl Vm {
 
         let result = self.run();
         // Leave nothing behind either way: the next execute starts from a clean frame
-        // stack, and no register survives to be misreported by a future root walk. Open
-        // upvalues left by an error unwind are *closed*, not dropped — an escaped closure
-        // (say, stored in a global before the error) must see the values its registers
-        // held at unwind time, not whatever the next execution writes there.
-        self.close_upvals_from(0);
-        self.state.frames.clear();
-        self.state.regs.clear();
-        self.state.open_top = None;
+        // stack, and no register survives to be misreported by a future root walk.
+        self.clear_stack();
+        if result.is_err() {
+            self.unwind_dead_evaluation();
+            // Whatever the unwinding produced is not the failed evaluation's value.
+            self.state.last_results.clear();
+        }
+        self.state.handlers = Value::NIL;
         result.map(|()| {
             self.state
                 .last_results
@@ -475,6 +493,50 @@ impl Vm {
                 .copied()
                 .unwrap_or(Value::UNSPECIFIED)
         })
+    }
+
+    /// Close every open cell, then empty the frames, registers and open top; the dynamic-state
+    /// lists stay. Open upvalues left by an error unwind are *closed*, not dropped — an
+    /// escaped closure (say, stored in a global before the error) must see the values its
+    /// registers held at unwind time, not whatever the next execution writes there.
+    fn clear_stack(&mut self) {
+        self.close_upvals_from(0);
+        self.state.frames.clear();
+        self.state.regs.clear();
+        self.state.open_top = None;
+    }
+
+    /// Run `closure` on `args` as the bottom frame of an empty stack, to completion.
+    fn run_from(&mut self, closure: Value, args: &[Value]) -> Result<(), VmError> {
+        let Some(proto) = self
+            .heap
+            .get::<Closure>(closure)
+            .map(|c| Rc::clone(&c.proto))
+        else {
+            return internal_res("a run began from a non-closure");
+        };
+        self.check_scheme_arity(&proto, args.len())?;
+        self.enter_bottom_frame(closure, proto, args, None);
+        self.run()
+    }
+
+    /// An evaluation is dead once an error ended it: run the `after` thunks of the extents it
+    /// was still inside, innermost first, each from the stack the previous run left empty.
+    /// `%unwind-all` removes a record before running its thunk, so a thunk that fails is
+    /// skipped by the next run rather than retried, and an error from a run is dropped in
+    /// favor of the one that killed the evaluation.
+    fn unwind_dead_evaluation(&mut self) {
+        while !self.state.winds.is_null() {
+            let before = self.state.winds;
+            let unwind_all = self.state.unwind_all;
+            let ran = self.run_from(unwind_all, &[]);
+            self.clear_stack();
+            // A run that fails without removing a record would fail the same way forever;
+            // only a ruse bug can do that, and giving up beats hanging the embedder.
+            if ran.is_err() && self.state.winds == before {
+                self.state.winds = Value::NIL;
+            }
+        }
     }
 
     fn run(&mut self) -> Result<(), VmError> {
@@ -834,11 +896,18 @@ impl Vm {
 
             // ------------------------------------------------------ first-class control
             Op::CaptureCc => {
-                let k = self.capture();
+                let k = self.capture()?;
                 self.set_reg(base + a, k);
             }
-            Op::WindPush | Op::WindPop => {
-                return unimplemented_op("dynamic-wind (WINDPUSH/WINDPOP)", "M7");
+            Op::WindPush => {
+                let (before, after) = (self.reg(base + a), self.reg(base + b));
+                let (winds, handlers) = (self.state.winds, self.state.handlers);
+                self.state.winds =
+                    rt::dynamic::wind_push(&mut self.heap, winds, handlers, before, after);
+            }
+            Op::WindPop => {
+                self.state.winds =
+                    rt::dynamic::pop(&self.heap, self.state.winds, Op::WindPop.mnemonic())?;
             }
             Op::HandlerPush | Op::HandlerPop => {
                 return unimplemented_op("exception handlers (HANDLERPUSH/HANDLERPOP)", "M7");
@@ -978,16 +1047,25 @@ impl Vm {
         // The frames that say which user call this serves are about to go, so the new
         // bottom frame keeps the answer.
         let site = self.attribution_span();
-        // Closing from register 0 moves every variable a discarded frame shared with a
-        // closure into its cell before the register goes.
-        self.close_upvals_from(0);
-        self.state.frames.clear();
-        self.state.open_top = None;
+        // Clearing closes from register 0, which moves every variable a discarded frame
+        // shared with a closure into its cell before the register goes.
+        self.clear_stack();
+        self.enter_bottom_frame(callee, proto, args, site);
+        Ok(Flow::Continue)
+    }
+
+    /// Make `callee` the only frame, over a register file holding just `args`. Returning
+    /// from the bottom frame ends the evaluation, so its return descriptor is never read.
+    fn enter_bottom_frame(
+        &mut self,
+        callee: Value,
+        proto: Rc<Proto>,
+        args: &[Value],
+        site: Option<Span>,
+    ) {
         self.state.regs.clear();
         self.state.regs.extend_from_slice(args);
         self.enter_window(&proto, 0, args.len());
-        // Returning from the bottom frame ends the evaluation, so its return descriptor
-        // is never read.
         self.state.frames.push(Frame {
             proto,
             closure: callee,
@@ -997,34 +1075,27 @@ impl Vm {
             nresults: 2,
             site,
         });
-        Ok(Flow::Continue)
     }
 
     /// `CAPTURECC`: the continuation of the current frame's call, as a copy of everything
     /// below that frame. Only the frame's callers can read what is saved, because the call
     /// that made the frame is what the continuation resumes; the frame's own registers stay
     /// out of it, and no upvalue cell is touched.
-    fn capture(&mut self) -> Value {
+    fn capture(&mut self) -> Result<Value, VmError> {
         let state = &self.state;
-        // `step` only runs over a live frame, so the empty arm just keeps this total.
-        let (below, capturing_base, ret) = match state.frames.split_last() {
-            Some((top, below)) => (
-                below,
-                top.base,
-                // The bottom frame's descriptor is a placeholder: returning from it ends the
-                // evaluation, so a continuation made there has no frame to deliver to.
-                (!below.is_empty()).then_some((top.ret_base, top.nresults)),
-            ),
-            None => (&[][..], 0, None),
+        let Some((top, below)) = state.frames.split_last() else {
+            return internal_res("CAPTURECC with no frame");
         };
+        // Frame entry sizes the register file over every live window, so the capturing
+        // frame's base is always inside it.
+        let Some(regs) = state.regs.get(..top.base) else {
+            return internal_res("a frame's base lies past the register file");
+        };
+        // The bottom frame's descriptor is a placeholder: returning from it ends the
+        // evaluation, so a continuation made there has no frame to deliver to.
+        let ret = (!below.is_empty()).then_some((top.ret_base, top.nresults));
         let snapshot = Snapshot {
-            // Frame entry sizes the register file over every live window, so the capturing
-            // frame's base is always inside it.
-            regs: state
-                .regs
-                .get(..capturing_base)
-                .unwrap_or(state.regs.as_slice())
-                .to_vec(),
+            regs: regs.to_vec(),
             frames: below
                 .iter()
                 .map(|f| SavedFrame {
@@ -1041,7 +1112,7 @@ impl Vm {
             winds: state.winds,
             handlers: state.handlers,
         };
-        self.heap.continuation(snapshot)
+        Ok(self.heap.continuation(snapshot))
     }
 
     /// Make `k`'s snapshot the running state and deliver `args` to it, as if the frame that
@@ -1317,6 +1388,8 @@ impl Vm {
             heap: &mut self.heap,
             out: &mut *self.out,
             globals: &mut self.state.globals,
+            winds: &mut self.state.winds,
+            handlers: &mut self.state.handlers,
         };
         match func {
             NativeImpl::One(f) => f(&mut ctx, &args).map(NativeResult::One),
@@ -1658,7 +1731,7 @@ mod tests {
     fn future_milestone_opcodes_are_typed_refusals() {
         let proto = Rc::new(Proto {
             code: vec![
-                Insn::iabc(Op::WindPush, 0, 0, 0),
+                Insn::iasbx(Op::HandlerPush, 0, 0),
                 Insn::iabc(Op::Return1, 0, 0, 0),
             ],
             max_window: 1,
@@ -2427,6 +2500,18 @@ mod tests {
         eval(&mut vm, "(a)");
         let v = eval(&mut vm, "(k 5)");
         assert_eq!(written(&vm, v), "(1 2 3 4 5 6 7 8 9)");
+    }
+
+    /// Only a ruse bug can make `%unwind-all` fail without removing a record, so the
+    /// stand-in here is a boot closure that is not one.
+    #[test]
+    fn unwinding_gives_up_when_a_run_fails_without_removing_a_record() {
+        let mut vm = quiet_vm();
+        let record = vm.heap.cons(Value::FALSE, Value::NIL);
+        vm.state.winds = vm.heap.cons(record, Value::NIL);
+        vm.state.unwind_all = Value::UNDEFINED;
+        vm.unwind_dead_evaluation();
+        assert!(vm.state.winds.is_null());
     }
 
     #[test]

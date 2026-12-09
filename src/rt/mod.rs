@@ -7,6 +7,7 @@
 //! second implementation of the language.
 
 pub mod arith;
+pub mod dynamic;
 pub mod equal;
 pub mod numeric;
 pub mod pairs;

@@ -211,9 +211,11 @@ ops! {
     /// if the frame returned them, any number of times. Touches no upvalue cell. Emitted
     /// only by the prelude. B and C unused.
     0x38 CaptureCc "CAPTURECC" Abc;
-    /// Push a dynamic-wind record: before-thunk RA, after-thunk RB. C unused.
+    /// Push the dynamic-wind record `(RA RB . handlers)` onto the wind list: before-thunk RA,
+    /// after-thunk RB, and the handler list in effect now, which a rewind reinstates around
+    /// each thunk. The VM only records the thunks; the prelude sequences them. C unused.
     0x39 WindPush "WINDPUSH" Abc;
-    /// Pop the top wind record. No operands.
+    /// Drop the innermost wind record. It rejects when the wind list is empty. No operands.
     0x3A WindPop "WINDPOP" Abc;
     /// Push exception handler RA, with `PC + sBx` as the escape target. The target is
     /// used only by the `guard` lowering: `with-exception-handler` is **non-transferring**

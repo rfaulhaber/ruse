@@ -1,0 +1,24 @@
+---
+source: tests/compile.rs
+expression: "disassemble(vm.heap(), &closure.proto)"
+---
+; proto dynamic-wind: nparams=3 has_rest=false window=7 consts=1 upvals=0 protos=1
+0000  MOVE        r5, r0
+0001  CALL        r5, 1, 1              ; 0 args, 0 results
+0002  WINDPUSH    r0, r2
+0003  LOADIMM     r4, unspecified
+0004  GETGLOBAL   r4, k0                ;  call-with-values
+0005  MOVE        r5, r1
+0006  CLOSURE     r6, p0
+0007  TAILCALL    r4, 3                 ; 2 args
+
+; proto dynamic-wind.p0: nparams=0 has_rest=true window=5 consts=2 upvals=1 protos=0
+;   u0 <- parent local r2
+0000  WINDPOP
+0001  LOADIMM     r2, unspecified
+0002  GETUPVAL    r3, u0
+0003  CALL        r3, 1, 1              ; 0 args, 0 results
+0004  GETGLOBAL   r2, k0                ;  apply
+0005  GETGLOBAL   r3, k1                ;  values
+0006  MOVE        r4, r0
+0007  TAILCALL    r2, 3                 ; 2 args
