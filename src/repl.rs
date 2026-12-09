@@ -31,10 +31,13 @@ pub fn start_repl() -> Result<()> {
                 };
                 for expr in &exprs {
                     match vm.eval_expr(expr) {
-                        // The unspecified value is what definitions and effects return;
-                        // echoing it would just be noise.
-                        Ok(v) if v.is_unspecified() => {}
-                        Ok(v) => println!("{}", value_to_string(vm.heap(), v, Style::Write)),
+                        Ok(_) => {
+                            // The unspecified value is what definitions and effects
+                            // return; echoing it would just be noise.
+                            for &v in vm.last_values().iter().filter(|v| !v.is_unspecified()) {
+                                println!("{}", value_to_string(vm.heap(), v, Style::Write));
+                            }
+                        }
                         Err(e) => {
                             report(e, trimmed);
                             break;

@@ -80,6 +80,11 @@ pub enum VmErrorKind {
         expected: String,
         got: usize,
     },
+    /// A `CALL` that wants an exact number of values (C=2 wants one, C=3 and up want
+    /// `C-1`) received another count. Zero values in a C=2 context are the unspecified
+    /// value, not this error.
+    #[error("expected {expected} value(s), got {got}")]
+    WrongValueCount { expected: usize, got: usize },
     #[error("call stack overflow ({limit} frames); deep recursion must be in tail position")]
     StackOverflow { limit: usize },
     /// A captured variable was read while it still held the `letrec*` black hole — a
@@ -154,6 +159,11 @@ mod tests {
 
         let e = VmError::new(VmErrorKind::DivisionByZero { op: "/" });
         assert_eq!(e.to_string(), "/: division by zero");
+        let e = VmError::new(VmErrorKind::WrongValueCount {
+            expected: 1,
+            got: 2,
+        });
+        assert_eq!(e.to_string(), "expected 1 value(s), got 2");
         let e = VmError::new(VmErrorKind::NumericDomain {
             op: "exact",
             detail: "no exact representation",

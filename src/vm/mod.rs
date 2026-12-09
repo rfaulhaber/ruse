@@ -20,9 +20,9 @@
 //! global access, `CALL`/`TAILCALL`/`RETURN`/`RETURN1`, and `PRIMCALL`. `TAILCALL`
 //! reuses the current frame unconditionally — constant-space tail recursion is R7RS
 //! §3.5, not an optimization. Opcodes belonging to later milestones (first-class
-//! control, open-ended argument/result counts, `DIV`'s exact rationals) return a typed
-//! [`VmErrorKind::Unimplemented`] instead of `unreachable!`, so a hand-assembled
-//! prototype degrades into a diagnostic rather than a crash.
+//! control, `DIV`'s exact rationals) return a typed [`VmErrorKind::Unimplemented`]
+//! instead of `unreachable!`, so a hand-assembled prototype degrades into a diagnostic
+//! rather than a crash.
 //!
 //! # Upvalues are cells, open then closed
 //!
@@ -34,6 +34,16 @@
 //! the value moves into it — when the variable's extent ends: at an explicit
 //! `CLOSEUPVALS` or closing `JMP`, and unconditionally when the owning frame returns or
 //! is reused by `TAILCALL`.
+//!
+//! # Multiple values and the open top
+//!
+//! There are no value registers: a callee's results reach its caller's window through
+//! `Vm::deliver`, shaped by the `CALL`'s C operand. `C=0` leaves every result at `R[A]`
+//! upward and records one past the last in `VmState::open_top`, where the next
+//! instruction — a `CALL`, `TAILCALL`, `PRIMCALL` or `RETURN` with `B=0` — picks the
+//! block up as its operands. The root walk extends the top frame's range over an open
+//! block, since one can outgrow the window and a safepoint sits between the two
+//! instructions.
 //!
 //! # Collection happens only at the safepoint
 //!
@@ -81,8 +91,7 @@ pub(crate) struct Frame {
     /// Absolute register index in the caller's window where results land (the caller's
     /// `R[A]` of the `CALL`).
     ret_base: usize,
-    /// The `CALL`'s C operand: `1` discards the result, `2` stores one value; `0` (all
-    /// results) is M7's.
+    /// The `CALL`'s C operand, which [`Vm::deliver`] interprets.
     nresults: u8,
 }
 
@@ -101,9 +110,13 @@ pub(crate) struct VmState {
     /// writes to it.
     pub(crate) open_upvals: Vec<(usize, Value)>,
     pub(crate) globals: Globals,
-    /// The previous top-level result, kept rooted so an embedder-held [`Value`] from the
-    /// last execution survives the next one's collections.
-    pub(crate) last_result: Value,
+    /// One past the last value of a pending open block, from the instruction that
+    /// produced it (a `CALL` with `C=0`) until the one that consumes it takes it. It is
+    /// part of the root set: a block can run past its frame's window.
+    pub(crate) open_top: Option<usize>,
+    /// The previous top-level evaluation's values, kept rooted so an embedder-held
+    /// [`Value`] from the last execution survives the next one's collections.
+    pub(crate) last_results: Vec<Value>,
     /// The prototype [`Vm::compile_only`] most recently handed out, kept rooted so its
     /// constants survive evaluations that run before the embedder executes it. A
     /// prototype on a frame or captured by a closure is rooted through those instead;
@@ -114,8 +127,8 @@ pub(crate) struct VmState {
 /// How one dispatched instruction left the loop.
 enum Flow {
     Continue,
-    /// The outermost frame returned this value.
-    Done(Value),
+    /// The outermost frame returned; its values are in `VmState::last_results`.
+    Done,
 }
 
 /// What kind of callable sits in a register.
@@ -159,7 +172,8 @@ impl Vm {
                 frames: Vec::new(),
                 open_upvals: Vec::new(),
                 globals,
-                last_result: Value::UNSPECIFIED,
+                open_top: None,
+                last_results: Vec::new(),
                 compiled: None,
             },
             prims,
@@ -217,6 +231,15 @@ impl Vm {
         self.state.globals.lookup_value(sym)
     }
 
+    /// Every value the most recent top-level evaluation produced, in order. An evaluation
+    /// that returned no values leaves this empty, while [`Vm::execute`] and the `eval_*`
+    /// methods report the first of them (or the unspecified value) as their result.
+    ///
+    /// Rooted until the next evaluation completes, like that result.
+    pub fn last_values(&self) -> &[Value] {
+        &self.state.last_results
+    }
+
     /// Register a native procedure: it gets a table index (usable by `PRIMCALL` while it
     /// fits in a byte) and a global binding under `name`.
     pub fn register_native(
@@ -270,6 +293,10 @@ impl Vm {
             && let Some(crate::ast::Expr::Symbol(head, _)) = elems.first()
             && head == "begin"
         {
+            // No subform runs, so nothing would replace the previous evaluation's values.
+            if elems.len() == 1 {
+                self.state.last_results.clear();
+            }
             let mut last = Value::UNSPECIFIED;
             for sub in &elems[1..] {
                 last = self.eval_expr(sub)?;
@@ -304,11 +331,13 @@ impl Vm {
 
     // ---------------------------------------------------------------- execution
 
-    /// Verify `proto`, then run it as a top-level chunk and return its value.
+    /// Verify `proto`, then run it as a top-level chunk and return its value: the first
+    /// of the values the chunk returned, or the unspecified value when it returned none.
+    /// [`Vm::last_values`] has all of them.
     ///
-    /// The returned [`Value`] stays rooted (as the VM's last result) until the next
-    /// `execute`, so it is safe to hold exactly that long; read anything you need from it
-    /// before running more code.
+    /// The returned [`Value`] stays rooted (as one of the VM's last results) until the
+    /// next `execute`, so it is safe to hold exactly that long; read anything you need
+    /// from it before running more code.
     pub fn execute(&mut self, proto: Rc<Proto>) -> Result<Value, VmError> {
         if !self.state.frames.is_empty() {
             return VmErrorKind::Internal {
@@ -323,6 +352,7 @@ impl Vm {
         })?;
 
         self.state.regs.clear();
+        self.state.open_top = None;
         self.state
             .regs
             .resize(usize::from(proto.max_window), Value::UNDEFINED);
@@ -344,13 +374,17 @@ impl Vm {
         self.close_upvals_from(0);
         self.state.frames.clear();
         self.state.regs.clear();
-        if let Ok(v) = result {
-            self.state.last_result = v;
-        }
-        result
+        self.state.open_top = None;
+        result.map(|()| {
+            self.state
+                .last_results
+                .first()
+                .copied()
+                .unwrap_or(Value::UNSPECIFIED)
+        })
     }
 
-    fn run(&mut self) -> Result<Value, VmError> {
+    fn run(&mut self) -> Result<(), VmError> {
         loop {
             if self.heap.should_collect() {
                 roots::safepoint(&mut self.heap, &self.state);
@@ -376,7 +410,7 @@ impl Vm {
 
             match self.step(insn) {
                 Ok(Flow::Continue) => {}
-                Ok(Flow::Done(v)) => return Ok(v),
+                Ok(Flow::Done) => return Ok(()),
                 Err(e) => return Err(attach(e, span)),
             }
         }
@@ -548,19 +582,16 @@ impl Vm {
             // ------------------------------------------------------ calls and returns
             Op::Call => return self.call(base, a, insn.b(), insn.c()),
             Op::TailCall => return self.tail_call(base, a, insn.b()),
-            Op::Return => match insn.b() {
-                // Zero values delivered to a one-value context: R7RS leaves it
-                // unspecified, and the unspecified value is exactly what we have.
-                1 => return self.do_return(Value::UNSPECIFIED),
-                2 => {
-                    let v = self.reg(base + a);
-                    return self.do_return(v);
-                }
-                _ => return unimplemented_op("multiple return values (RETURN)", "M7"),
-            },
+            Op::Return => {
+                let n = match b {
+                    0 => self.take_open_block(base + a)?,
+                    _ => b - 1,
+                };
+                return self.return_registers(base + a, n);
+            }
             Op::Return1 => {
                 let v = self.reg(base + a);
-                return self.do_return(v);
+                return self.return_values(&[v]);
             }
             Op::Apply => return unimplemented_op("argument spreading (APPLY)", "M9"),
 
@@ -671,10 +702,11 @@ impl Vm {
                 self.set_reg(base + a, v);
             }
             Op::PrimCall => {
-                if insn.b() == 0 {
-                    return unimplemented_op("open-ended argument counts (B=0)", "M7");
-                }
-                let v = self.run_native(insn.c().into(), base + a + 1, b - 1)?;
+                let nargs = match b {
+                    0 => self.take_open_block(base + a + 1)?,
+                    _ => b - 1,
+                };
+                let v = self.run_native(insn.c().into(), base + a + 1, nargs)?;
                 self.set_reg(base + a, v);
             }
 
@@ -693,15 +725,13 @@ impl Vm {
 
     // ---------------------------------------------------------------- calls
 
-    /// `CALL A B C`: invoke `R[A]` with `B-1` args; per C, discard or store the result.
+    /// `CALL A B C`: invoke `R[A]` with `B-1` args, or with the open block when `B=0`;
+    /// the results reach the caller as [`Vm::deliver`] describes for C.
     fn call(&mut self, base: usize, a: usize, b: u8, c: u8) -> Result<Flow, VmError> {
-        if b == 0 {
-            return unimplemented_op("open-ended argument counts (B=0)", "M7");
-        }
-        if c == 0 || c > 2 {
-            return unimplemented_op("multiple-value result contexts (C=0 or C>2)", "M7");
-        }
-        let nargs = usize::from(b) - 1;
+        let nargs = match b {
+            0 => self.take_open_block(base + a + 1)?,
+            _ => usize::from(b) - 1,
+        };
         let callee = self.reg(base + a);
 
         match self.callee_kind(callee) {
@@ -727,9 +757,7 @@ impl Vm {
             }
             Callee::Native(index) => {
                 let v = self.run_native(index, base + a + 1, nargs)?;
-                if c == 2 {
-                    self.set_reg(base + a, v);
-                }
+                self.deliver(&[v], base + a, c)?;
                 Ok(Flow::Continue)
             }
             Callee::NotCallable => VmErrorKind::NotCallable {
@@ -742,10 +770,10 @@ impl Vm {
     /// `TAILCALL A B`: replace the current frame. Never grows the frame stack — this is
     /// R7RS §3.5's guarantee, and the reason deep tail recursion runs in constant space.
     fn tail_call(&mut self, base: usize, a: usize, b: u8) -> Result<Flow, VmError> {
-        if b == 0 {
-            return unimplemented_op("open-ended argument counts (B=0)", "M7");
-        }
-        let nargs = usize::from(b) - 1;
+        let nargs = match b {
+            0 => self.take_open_block(base + a + 1)?,
+            _ => usize::from(b) - 1,
+        };
         let callee = self.reg(base + a);
 
         match self.callee_kind(callee) {
@@ -773,7 +801,7 @@ impl Vm {
             // *current* frame, exactly as call-then-return would.
             Callee::Native(index) => {
                 let v = self.run_native(index, base + a + 1, nargs)?;
-                self.do_return(v)
+                self.return_values(&[v])
             }
             Callee::NotCallable => VmErrorKind::NotCallable {
                 got: rt::type_name(&self.heap, callee),
@@ -782,8 +810,29 @@ impl Vm {
         }
     }
 
-    /// Return `v` from the current frame to its caller — or out of [`Vm::execute`].
-    fn do_return(&mut self, v: Value) -> Result<Flow, VmError> {
+    /// Return the `n` registers starting at absolute index `first` from the current frame.
+    /// Only two or more values are copied out of the register file: delivery writes to it,
+    /// and one value needs no allocation.
+    fn return_registers(&mut self, first: usize, n: usize) -> Result<Flow, VmError> {
+        match n {
+            0 => self.return_values(&[]),
+            1 => {
+                let v = self.reg(first);
+                self.return_values(&[v])
+            }
+            _ => {
+                let Some(block) = self.state.regs.get(first..first + n) else {
+                    return internal("returned block outside the register file");
+                };
+                let values = block.to_vec();
+                self.return_values(&values)
+            }
+        }
+    }
+
+    /// Pop the current frame, close its cells, then deliver `values` to its caller — or,
+    /// for the outermost frame, finish the evaluation with them as its results.
+    fn return_values(&mut self, values: &[Value]) -> Result<Flow, VmError> {
         let Some(frame) = self.state.frames.pop() else {
             return internal("RETURN with no frame");
         };
@@ -793,14 +842,86 @@ impl Vm {
         // is the frame-exit half, which covers tail paths without a trailing instruction.)
         self.close_upvals_from(frame.base);
         if self.state.frames.is_empty() {
-            return Ok(Flow::Done(v));
+            self.state.last_results.clear();
+            self.state.last_results.extend_from_slice(values);
+            return Ok(Flow::Done);
         }
-        match frame.nresults {
-            1 => {}
-            2 => self.set_reg(frame.ret_base, v),
-            _ => return internal("frame pushed with an unvalidated result count"),
-        }
+        self.deliver(values, frame.ret_base, frame.nresults)?;
         Ok(Flow::Continue)
+    }
+
+    /// Hand `values` to the receiving context of a `CALL` whose results land at
+    /// `ret_base` and whose C operand was `nresults`. Every way a result reaches a
+    /// caller — `RETURN`, `RETURN1` and native results alike — goes through here, so the
+    /// count rules live in one place.
+    fn deliver(&mut self, values: &[Value], ret_base: usize, nresults: u8) -> Result<(), VmError> {
+        match nresults {
+            // R7RS §6.10: a continuation made for effect takes any number of values.
+            1 => {}
+            2 => match values {
+                // R7RS leaves zero values in a one-value context unspecified, so the
+                // unspecified value is delivered rather than an error raised.
+                [] => self.set_reg(ret_base, Value::UNSPECIFIED),
+                [v] => self.set_reg(ret_base, *v),
+                _ => {
+                    return VmErrorKind::WrongValueCount {
+                        expected: 1,
+                        got: values.len(),
+                    }
+                    .err();
+                }
+            },
+            0 => {
+                let end = ret_base + values.len();
+                if self.state.regs.len() < end {
+                    self.state.regs.resize(end, Value::UNDEFINED);
+                }
+                self.state.regs[ret_base..end].copy_from_slice(values);
+                self.state.open_top = Some(end);
+            }
+            n => {
+                let expected = usize::from(n) - 1;
+                if values.len() != expected {
+                    return VmErrorKind::WrongValueCount {
+                        expected,
+                        got: values.len(),
+                    }
+                    .err();
+                }
+                for (i, &v) in values.iter().enumerate() {
+                    self.set_reg(ret_base + i, v);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Length of the open block `[first, open_top)`, consuming it.
+    ///
+    /// An open-ended operand with no block to read comes only from hand-assembled
+    /// bytecode (the compiler always pairs producer and consumer), so it rejects rather
+    /// than blaming ruse. The calling instruction is the current frame's
+    /// last-dispatched one, which names the rejection.
+    fn take_open_block(&mut self, first: usize) -> Result<usize, VmError> {
+        if let Some(len) = self
+            .state
+            .open_top
+            .take()
+            .and_then(|top| top.checked_sub(first))
+        {
+            return Ok(len);
+        }
+        let mnemonic = self
+            .state
+            .frames
+            .last()
+            .and_then(|f| f.proto.code.get(f.pc.checked_sub(1)?))
+            .and_then(|insn| insn.opcode())
+            .map_or("an instruction", Op::mnemonic);
+        VmErrorKind::Rejected {
+            message: format!("{mnemonic} has an open-ended operand but no open block precedes it"),
+        }
+        .err()
     }
 
     fn callee_kind(&self, callee: Value) -> Callee {
@@ -1298,6 +1419,238 @@ mod tests {
             panic!("expected a runtime error, got {err}");
         };
         assert_eq!(err.kind, VmErrorKind::UnknownNative { index: 9_999 });
+    }
+
+    /// `(lambda () (values 1 2))`, hand-assembled.
+    fn two_values() -> Rc<Proto> {
+        Rc::new(Proto {
+            code: vec![
+                Insn::iasbx(Op::LoadI, 0, 1),
+                Insn::iasbx(Op::LoadI, 1, 2),
+                Insn::iabc(Op::Return, 0, 3, 0),
+            ],
+            max_window: 2,
+            ..Proto::default()
+        })
+    }
+
+    /// Run `code` as a chunk with a window of 4 whose child p0 is `two_values`.
+    fn run_over_two_values(vm: &mut Vm, code: Vec<Insn>) -> Result<Value, VmError> {
+        vm.execute(Rc::new(Proto {
+            code,
+            protos: vec![two_values()],
+            max_window: 4,
+            ..Proto::default()
+        }))
+    }
+
+    fn fixnums(vs: &[Value]) -> Vec<i64> {
+        vs.iter().filter_map(|v| v.as_fixnum()).collect()
+    }
+
+    fn written(vm: &Vm, v: Value) -> String {
+        crate::rt::write::value_to_string(vm.heap(), v, crate::rt::write::Style::Write)
+    }
+
+    #[test]
+    fn value_counts_follow_the_delivery_table() {
+        let clo = Insn::iabx(Op::Closure, 0, 0);
+        let call = |c| Insn::iabc(Op::Call, 0, 1, c);
+        let ret1 = Insn::iabc(Op::Return1, 0, 0, 0);
+        let mut vm = quiet_vm();
+        // C=0 then RETURN B=0: every value reaches the bottom frame.
+        let v = run_over_two_values(&mut vm, vec![clo, call(0), Insn::iabc(Op::Return, 0, 0, 0)])
+            .unwrap();
+        assert_eq!(v.as_fixnum(), Some(1));
+        assert_eq!(fixnums(vm.last_values()), [1, 2]);
+        // C=1 discards any number of values.
+        let v = run_over_two_values(
+            &mut vm,
+            vec![clo, call(1), Insn::iasbx(Op::LoadI, 0, 7), ret1],
+        )
+        .unwrap();
+        assert_eq!(v.as_fixnum(), Some(7));
+        // C=2 wants exactly one.
+        let e = run_over_two_values(&mut vm, vec![clo, call(2), ret1]).unwrap_err();
+        assert_eq!(
+            e.kind,
+            VmErrorKind::WrongValueCount {
+                expected: 1,
+                got: 2
+            }
+        );
+        // C=3 wants exactly two, C=4 exactly three.
+        run_over_two_values(&mut vm, vec![clo, call(3), Insn::iabc(Op::Return, 0, 3, 0)]).unwrap();
+        assert_eq!(fixnums(vm.last_values()), [1, 2]);
+        let e = run_over_two_values(&mut vm, vec![clo, call(4), ret1]).unwrap_err();
+        assert_eq!(
+            e.kind,
+            VmErrorKind::WrongValueCount {
+                expected: 3,
+                got: 2
+            }
+        );
+    }
+
+    #[test]
+    fn an_open_block_feeds_the_next_call() {
+        let mut vm = quiet_vm();
+        let list = vm.global("list").unwrap();
+        // `(list (values 1 2))`, spread: the open block is the argument list.
+        let spread = |rest: &[Insn]| {
+            let mut code = vec![
+                Insn::iabx(Op::LoadK, 0, 0),
+                Insn::iabx(Op::Closure, 1, 0),
+                Insn::iabc(Op::Call, 1, 1, 0),
+            ];
+            code.extend_from_slice(rest);
+            Rc::new(Proto {
+                code,
+                consts: vec![list],
+                protos: vec![two_values()],
+                max_window: 4,
+                ..Proto::default()
+            })
+        };
+        let call = Insn::iabc(Op::Call, 0, 0, 2);
+        let ret1 = Insn::iabc(Op::Return1, 0, 0, 0);
+        let v = vm.execute(spread(&[call, ret1])).unwrap();
+        assert_eq!(written(&vm, v), "(1 2)");
+
+        let tail = Insn::iabc(Op::TailCall, 0, 0, 0);
+        let v = vm.execute(spread(&[tail])).unwrap();
+        assert_eq!(written(&vm, v), "(1 2)");
+    }
+
+    #[test]
+    fn a_native_result_in_an_open_context_is_one_value() {
+        let mut vm = quiet_vm();
+        let list = vm.global("list").unwrap();
+        // `(list 5)` with C=0: one value, delivered as an open block of length one.
+        let proto = Rc::new(Proto {
+            code: vec![
+                Insn::iabx(Op::LoadK, 0, 0),
+                Insn::iasbx(Op::LoadI, 1, 5),
+                Insn::iabc(Op::Call, 0, 2, 0),
+                Insn::iabc(Op::Return, 0, 0, 0),
+            ],
+            consts: vec![list],
+            max_window: 2,
+            ..Proto::default()
+        });
+        let v = vm.execute(proto).unwrap();
+        assert_eq!(written(&vm, v), "(5)");
+        assert_eq!(vm.last_values().len(), 1);
+    }
+
+    #[test]
+    fn zero_values_in_a_one_value_context_are_unspecified() {
+        let none = Rc::new(Proto {
+            code: vec![Insn::iabc(Op::Return, 0, 1, 0)],
+            ..Proto::default()
+        });
+        let run = |vm: &mut Vm, c: u8, ret: Insn| {
+            vm.execute(Rc::new(Proto {
+                code: vec![
+                    Insn::iabx(Op::Closure, 0, 0),
+                    Insn::iabc(Op::Call, 0, 1, c),
+                    ret,
+                ],
+                protos: vec![Rc::clone(&none)],
+                max_window: 1,
+                ..Proto::default()
+            }))
+            .unwrap()
+        };
+        let mut vm = quiet_vm();
+        let v = run(&mut vm, 2, Insn::iabc(Op::Return1, 0, 0, 0));
+        assert!(v.is_unspecified());
+        run(&mut vm, 0, Insn::iabc(Op::Return, 0, 0, 0));
+        assert!(vm.last_values().is_empty());
+    }
+
+    #[test]
+    fn an_open_operand_with_nothing_open_is_rejected_by_name() {
+        let mut vm = quiet_vm();
+        for insn in [
+            Insn::iabc(Op::Call, 0, 0, 1),
+            Insn::iabc(Op::TailCall, 0, 0, 0),
+            Insn::iabc(Op::PrimCall, 0, 0, 0),
+            Insn::iabc(Op::Return, 0, 0, 0),
+        ] {
+            let proto = Rc::new(Proto {
+                code: vec![insn, Insn::iabc(Op::Return1, 0, 0, 0)],
+                max_window: 1,
+                ..Proto::default()
+            });
+            let err = vm.execute(proto).unwrap_err();
+            let VmErrorKind::Rejected { message } = err.kind else {
+                panic!("expected a rejection, got {err}");
+            };
+            let mnemonic = insn.opcode().unwrap().mnemonic();
+            assert!(message.starts_with(mnemonic), "{message}");
+        }
+    }
+
+    #[test]
+    fn an_empty_begin_leaves_no_stale_values() {
+        let mut vm = quiet_vm();
+        run_over_two_values(
+            &mut vm,
+            vec![
+                Insn::iabx(Op::Closure, 0, 0),
+                Insn::iabc(Op::Call, 0, 1, 0),
+                Insn::iabc(Op::Return, 0, 0, 0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(vm.last_values().len(), 2);
+        let v = eval(&mut vm, "(begin)");
+        assert!(v.is_unspecified());
+        assert!(vm.last_values().is_empty());
+    }
+
+    /// Six pairs in `regs[0..6]` under one frame whose window covers only two of them,
+    /// then a collection with `open_top` as given. The pairs are returned for the caller
+    /// to ask the heap about.
+    fn collect_over_six_registers(vm: &mut Vm, open_top: Option<usize>) -> Vec<Value> {
+        let pairs: Vec<Value> = (0..6)
+            .map(|i| {
+                let n = vm.heap.integer(i);
+                vm.heap.cons(n, Value::NIL)
+            })
+            .collect();
+        vm.state.regs = pairs.clone();
+        vm.state.frames.push(Frame {
+            proto: Rc::new(Proto {
+                code: vec![Insn::iabc(Op::Return1, 0, 0, 0)],
+                max_window: 2,
+                ..Proto::default()
+            }),
+            closure: Value::UNDEFINED,
+            base: 0,
+            pc: 0,
+            ret_base: 0,
+            nresults: 2,
+        });
+        vm.state.open_top = open_top;
+        roots::safepoint(&mut vm.heap, &vm.state);
+        vm.state.frames.clear();
+        vm.state.regs.clear();
+        vm.state.open_top = None;
+        pairs
+    }
+
+    #[test]
+    fn an_open_block_past_the_window_is_rooted() {
+        let mut vm = quiet_vm();
+        let pairs = collect_over_six_registers(&mut vm, Some(6));
+        assert!(pairs.iter().all(|&p| vm.heap().contains(p)));
+
+        // Without the open top only the window's two registers are roots.
+        let pairs = collect_over_six_registers(&mut vm, None);
+        assert!(pairs[..2].iter().all(|&p| vm.heap().contains(p)));
+        assert!(pairs[2..].iter().all(|&p| !vm.heap().contains(p)));
     }
 
     #[test]

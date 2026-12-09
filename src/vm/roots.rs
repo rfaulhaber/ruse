@@ -13,20 +13,30 @@ use super::VmState;
 
 // SAFETY: reports every `Value` the VM owns — each live frame's callee closure, its
 // prototype-tree constants, and its full register window, plus every open upvalue cell,
-// the global table, the held last result, and the constants of the most recently
+// the global table, every held last result, and the constants of the most recently
 // compiled prototype. Windows are complete root sets by construction: every register in
 // `[base, base + max_window)` was cleared to `undefined` at frame entry and only ever
-// rewritten with live values. Registers above the deepest live window are neither
-// reported nor ever read again, so stale words there are harmless. Open cells must be
-// reported here because closing writes to them even after every closure that shared
-// them has died; the variable an open cell names lives in a register a frame walk
-// already reports.
+// rewritten with live values. While an open block is pending, the top frame's range
+// grows to cover it: only a delivery into that frame produces a block, it writes every
+// word of `[ret_base, open_top)`, and nothing frees those objects while the block is
+// reported, so the words are live even where the block runs past the window. Registers
+// above the deepest live window and any open block are neither reported nor ever read
+// again, so stale words there are harmless. Open cells must be reported here because
+// closing writes to them even after every closure that shared them has died; the
+// variable an open cell names lives in a register a frame walk already reports.
 unsafe impl Trace for VmState {
     fn trace(&self, tracer: &mut Tracer<'_>) {
-        for frame in &self.frames {
+        let top_frame = self.frames.len().saturating_sub(1);
+        for (i, frame) in self.frames.iter().enumerate() {
             tracer.mark(frame.closure);
             frame.proto.trace_values(tracer);
-            let end = (frame.base + usize::from(frame.proto.max_window)).min(self.regs.len());
+            let mut end = frame.base + usize::from(frame.proto.max_window);
+            if i == top_frame
+                && let Some(top) = self.open_top
+            {
+                end = end.max(top);
+            }
+            let end = end.min(self.regs.len());
             for &v in self.regs.get(frame.base..end).unwrap_or(&[]) {
                 tracer.mark(v);
             }
@@ -35,7 +45,9 @@ unsafe impl Trace for VmState {
             tracer.mark(cell);
         }
         self.globals.trace_into(tracer);
-        tracer.mark(self.last_result);
+        for &v in &self.last_results {
+            tracer.mark(v);
+        }
         self.compiled.trace(tracer);
     }
 }
@@ -43,13 +55,14 @@ unsafe impl Trace for VmState {
 /// The dispatch loop's safepoint: collect with the VM state as the root set.
 pub(super) fn safepoint(heap: &mut Heap, state: &VmState) {
     // SAFETY: called only at an instruction boundary. The `Trace` impl above reports
-    // every register of every live window, every frame's closure and prototype
-    // constants, the globals, the held result, and the retained compiled prototype —
-    // which is every `Value` the VM itself will read again. Native primitives run
-    // entirely between safepoints and never trigger one, so no VM-internal Rust local
-    // holds an unrooted `Value` here. Values an *embedder* holds are outside this claim:
-    // their documented contract (`Vm::global`, `Vm::execute`, `Vm::compile_only`) is
-    // validity until the next evaluation, with `Vm::pins` as the way to hold on longer.
+    // every register of every live window plus the open block the previous instruction
+    // may have left past the top one, every frame's closure and prototype constants, the
+    // globals, the held results, and the retained compiled prototype — which is every
+    // `Value` the VM itself will read again. Native primitives run entirely between
+    // safepoints and never trigger one, so no VM-internal Rust local holds an unrooted
+    // `Value` here. Values an *embedder* holds are outside this claim: their documented
+    // contract (`Vm::global`, `Vm::execute`, `Vm::compile_only`) is validity until the
+    // next evaluation, with `Vm::pins` as the way to hold on longer.
     unsafe {
         heap.collect(state);
     }
