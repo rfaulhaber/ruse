@@ -36,16 +36,33 @@ pub struct NativeCtx<'a> {
 /// future JIT can call entries directly.
 pub type NativeFn = fn(&mut NativeCtx<'_>, &[Value]) -> Result<Value, VmError>;
 
+/// A native that returns any number of values: `values`, `floor/` and the like. They are
+/// delivered the way a Scheme procedure's `RETURN` delivers them.
+pub type NativeManyFn = fn(&mut NativeCtx<'_>, &[Value]) -> Result<Vec<Value>, VmError>;
+
+/// A table entry's function, by how many values it returns.
+#[derive(Clone, Copy)]
+pub enum NativeImpl {
+    One(NativeFn),
+    Many(NativeManyFn),
+}
+
 /// One table entry.
 pub struct PrimDef {
     pub name: String,
     pub min_args: usize,
     /// `None` = variadic.
     pub max_args: Option<usize>,
-    pub func: NativeFn,
+    pub func: NativeImpl,
 }
 
 impl PrimDef {
+    /// Whether the native may return other than one value. `PRIMCALL` delivers exactly
+    /// one, so such a native always compiles to a real `CALL`.
+    pub fn returns_many(&self) -> bool {
+        matches!(self.func, NativeImpl::Many(_))
+    }
+
     /// Human text for an arity: "2", "at least 1", "1 to 2".
     pub fn expected_text(min: usize, max: Option<usize>) -> String {
         match max {
@@ -137,8 +154,18 @@ pub fn install(prims: &mut PrimTable, heap: &mut Heap, globals: &mut Globals) {
         ("append", 0, None, n_append),
         ("list->vector", 1, Some(1), n_list_to_vector),
     ];
-    // The numeric surface follows the literal table so every earlier index stays put.
-    for &(name, min, max, func) in defs.iter().chain(rt::numeric::DEFS) {
+    let many_defs: &[(&str, usize, Option<usize>, NativeManyFn)] = &[("values", 0, None, n_values)];
+    // The numeric surface follows the literal table so every earlier index stays put, and
+    // the natives that return several values come last.
+    let one = defs
+        .iter()
+        .chain(rt::numeric::DEFS)
+        .map(|&(name, min, max, func)| (name, min, max, NativeImpl::One(func)));
+    let many = many_defs
+        .iter()
+        .chain(rt::numeric::MANY_DEFS)
+        .map(|&(name, min, max, func)| (name, min, max, NativeImpl::Many(func)));
+    for (name, min, max, func) in one.chain(many) {
         let index = prims.register(PrimDef {
             name: name.to_string(),
             min_args: min,
@@ -417,6 +444,12 @@ fn n_newline(ctx: &mut NativeCtx<'_>, _args: &[Value]) -> Result<Value, VmError>
     emit(ctx, "\n")
 }
 
+// ---------------------------------------------------------------- multiple values
+
+fn n_values(_ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Vec<Value>, VmError> {
+    Ok(args.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,7 +480,10 @@ mod tests {
             out: &mut sink,
             globals,
         };
-        (def.func)(&mut ctx, args)
+        let NativeImpl::One(func) = def.func else {
+            panic!("{name} returns several values");
+        };
+        func(&mut ctx, args)
     }
 
     #[test]
@@ -539,10 +575,10 @@ mod tests {
                 out: &mut sink,
                 globals: &mut globals,
             };
-            assert_eq!(
-                (def.func)(&mut ctx, &[s]).expect("write"),
-                Value::UNSPECIFIED
-            );
+            let NativeImpl::One(func) = def.func else {
+                panic!("write returns several values");
+            };
+            assert_eq!(func(&mut ctx, &[s]).expect("write"), Value::UNSPECIFIED);
         }
         assert_eq!(String::from_utf8(sink).expect("utf8"), "\"hi\\n\"");
     }

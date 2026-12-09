@@ -7,10 +7,11 @@
 
 use std::cmp::Ordering;
 
+use crate::gc::Heap;
 use crate::num::{Num, NumError, NumResult};
 use crate::rt;
 use crate::rt::arith::{binary, num_err, operand, unary, unbox};
-use crate::rt::prims::{NativeCtx, NativeFn, arg};
+use crate::rt::prims::{NativeCtx, NativeFn, NativeManyFn, arg};
 use crate::rt::wrong_type;
 use crate::value::Value;
 use crate::value::object::Str;
@@ -75,6 +76,13 @@ pub(crate) const DEFS: &[(&str, usize, Option<usize>, NativeFn)] = &[
     ("imag-part", 1, Some(1), n_imag_part),
     ("magnitude", 1, Some(1), n_magnitude),
     ("angle", 1, Some(1), n_angle),
+];
+
+/// The natives that return two values, installed after every single-valued entry.
+pub(crate) const MANY_DEFS: &[(&str, usize, Option<usize>, NativeManyFn)] = &[
+    ("floor/", 2, Some(2), n_floor_div),
+    ("truncate/", 2, Some(2), n_truncate_div),
+    ("exact-integer-sqrt", 1, Some(1), n_exact_integer_sqrt),
 ];
 
 // ---------------------------------------------------------------- predicates
@@ -253,6 +261,36 @@ fn n_truncate_quotient(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value,
 fn n_truncate_remainder(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
     let (a, b) = (arg(args, 0), arg(args, 1));
     binary(ctx.heap, "truncate-remainder", a, b, Num::remainder)
+}
+
+/// Boxes both results of a tower operation that returns a pair.
+fn pair(
+    heap: &mut Heap,
+    op: &'static str,
+    result: Result<(Num, Num), NumError>,
+) -> Result<Vec<Value>, VmError> {
+    let (a, b) = result.map_err(|e| num_err(op, e))?;
+    Ok(vec![heap.number(a), heap.number(b)])
+}
+
+fn n_floor_div(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Vec<Value>, VmError> {
+    const OP: &str = "floor/";
+    let x = operand(ctx.heap, OP, arg(args, 0))?;
+    let y = operand(ctx.heap, OP, arg(args, 1))?;
+    pair(ctx.heap, OP, x.floor_div(&y))
+}
+
+fn n_truncate_div(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Vec<Value>, VmError> {
+    const OP: &str = "truncate/";
+    let x = operand(ctx.heap, OP, arg(args, 0))?;
+    let y = operand(ctx.heap, OP, arg(args, 1))?;
+    pair(ctx.heap, OP, x.truncate_div(&y))
+}
+
+fn n_exact_integer_sqrt(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Vec<Value>, VmError> {
+    const OP: &str = "exact-integer-sqrt";
+    let n = operand(ctx.heap, OP, arg(args, 0))?;
+    pair(ctx.heap, OP, n.exact_integer_sqrt())
 }
 
 // ---------------------------------------------------------------- one-operand operations

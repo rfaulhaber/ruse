@@ -1004,8 +1004,8 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// A licensed native without a dedicated opcode, with statically compatible arity
-    /// and a byte-sized table index, compiles to `PRIMCALL`.
+    /// A licensed single-valued native without a dedicated opcode, with statically
+    /// compatible arity and a byte-sized table index, compiles to `PRIMCALL`.
     fn emit_primcall(
         &mut self,
         name: &str,
@@ -1020,6 +1020,11 @@ impl Compiler<'_> {
         let Ok(index) = u8::try_from(index) else {
             return Ok(None);
         };
+        // `PRIMCALL` delivers one value, so a native that may return several needs the
+        // real `CALL`'s receiving context.
+        if def.returns_many() {
+            return Ok(None);
+        }
         let n = args.len();
         if n < def.min_args || def.max_args.is_some_and(|max| n > max) {
             // Compile the honest call instead; the runtime arity error names the prim.

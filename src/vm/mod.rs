@@ -66,7 +66,7 @@ use crate::bytecode::UpvalDesc;
 use crate::bytecode::{Insn, Op, Proto, verify};
 use crate::gc::Heap;
 use crate::rt;
-use crate::rt::prims::{NativeCtx, NativeFn, PrimDef, PrimTable};
+use crate::rt::prims::{NativeCtx, NativeFn, NativeImpl, PrimDef, PrimTable};
 use crate::span::Span;
 use crate::value::Value;
 use crate::value::object::{Closure, NativeProc, Symbol, UpvalueCell};
@@ -138,6 +138,21 @@ enum Callee {
     Closure(Rc<Proto>),
     Native(u32),
     NotCallable,
+}
+
+/// What a native returned. One value is by far the common case and stays off the heap.
+enum NativeResult {
+    One(Value),
+    Many(Vec<Value>),
+}
+
+impl NativeResult {
+    fn values(&self) -> &[Value] {
+        match self {
+            Self::One(v) => std::slice::from_ref(v),
+            Self::Many(vs) => vs,
+        }
+    }
 }
 
 /// The virtual machine: heap, state, native-function table, and output sink.
@@ -255,7 +270,7 @@ impl Vm {
             name: name.to_string(),
             min_args,
             max_args,
-            func,
+            func: NativeImpl::One(func),
         });
         let proc = self.heap.native_proc(name, index);
         let sym = self.heap.symbol(name);
@@ -714,8 +729,8 @@ impl Vm {
                     0 => self.take_open_block(base + a + 1)?,
                     _ => b - 1,
                 };
-                let v = self.run_native(insn.c().into(), base + a + 1, nargs)?;
-                self.set_reg(base + a, v);
+                let result = self.run_native(insn.c().into(), base + a + 1, nargs)?;
+                self.deliver(result.values(), base + a, 2)?;
             }
 
             // ------------------------------------------------------ first-class control
@@ -764,8 +779,8 @@ impl Vm {
                 Ok(Flow::Continue)
             }
             Callee::Native(index) => {
-                let v = self.run_native(index, base + a + 1, nargs)?;
-                self.deliver(&[v], base + a, c)?;
+                let result = self.run_native(index, base + a + 1, nargs)?;
+                self.deliver(result.values(), base + a, c)?;
                 Ok(Flow::Continue)
             }
             Callee::NotCallable => VmErrorKind::NotCallable {
@@ -805,11 +820,11 @@ impl Vm {
                 f.pc = 0;
                 Ok(Flow::Continue)
             }
-            // A tail call to a native runs it and returns its value to the caller of the
+            // A tail call to a native runs it and returns its values to the caller of the
             // *current* frame, exactly as call-then-return would.
             Callee::Native(index) => {
-                let v = self.run_native(index, base + a + 1, nargs)?;
-                self.return_values(&[v])
+                let result = self.run_native(index, base + a + 1, nargs)?;
+                self.return_values(result.values())
             }
             Callee::NotCallable => VmErrorKind::NotCallable {
                 got: rt::type_name(&self.heap, callee),
@@ -990,7 +1005,12 @@ impl Vm {
 
     /// Run native `index` on the `nargs` values starting at absolute register
     /// `args_base`. Runs framelessly: no bytecode frame, no safepoint.
-    fn run_native(&mut self, index: u32, args_base: usize, nargs: usize) -> Result<Value, VmError> {
+    fn run_native(
+        &mut self,
+        index: u32,
+        args_base: usize,
+        nargs: usize,
+    ) -> Result<NativeResult, VmError> {
         let (func, min, max, name) = match self.prims.get(index) {
             Some(def) => (def.func, def.min_args, def.max_args, def.name.clone()),
             // Reachable with malformed input, not through a VM bug: PRIMCALL's index is
@@ -1019,7 +1039,10 @@ impl Vm {
             out: &mut *self.out,
             globals: &mut self.state.globals,
         };
-        (func)(&mut ctx, &args)
+        match func {
+            NativeImpl::One(f) => f(&mut ctx, &args).map(NativeResult::One),
+            NativeImpl::Many(f) => f(&mut ctx, &args).map(NativeResult::Many),
+        }
     }
 
     // ---------------------------------------------------------------- registers
