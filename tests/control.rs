@@ -570,6 +570,26 @@ fn after_thunks_run_when_an_evaluation_fails() {
     );
 }
 
+/// An after thunk that re-enters the extent through a continuation reinstalls the very same
+/// wind list, so a body that fails again meets unwinding with the list it had the first time.
+#[test]
+fn unwinding_continues_when_an_after_thunk_reenters_the_extent() {
+    let mut vm = vm();
+    eval(&mut vm, NOTE);
+    let e = eval_err(
+        &mut vm,
+        "(define k #f) (define n 0)
+         (dynamic-wind (lambda () (note 'in))
+                       (lambda () (call/cc (lambda (c) (set! k c))) (car '()))
+                       (lambda () (note 'out) (if (= n 0) (begin (set! n 1) (k #f)))))",
+    );
+    assert!(matches!(
+        vm_kind(&e),
+        VmErrorKind::WrongType { op: "car", .. }
+    ));
+    assert_eq!(show(&mut vm, "(reverse log)"), "(in out in out)");
+}
+
 #[test]
 fn a_failed_evaluation_leaves_no_values_even_when_unwinding_finishes_another() {
     let mut vm = vm();

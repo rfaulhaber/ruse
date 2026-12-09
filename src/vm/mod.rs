@@ -89,7 +89,7 @@ use crate::rt::prims::{NativeCtx, NativeFn, NativeImpl, PrimDef, PrimTable};
 use crate::span::Span;
 use crate::value::Value;
 use crate::value::object::{
-    Closure, Continuation, NativeProc, SavedFrame, Snapshot, Symbol, UpvalueCell,
+    Closure, Continuation, NativeProc, Pair, SavedFrame, Snapshot, Symbol, UpvalueCell,
 };
 
 use error::{VmError, VmErrorKind};
@@ -506,8 +506,10 @@ impl Vm {
         self.state.open_top = None;
     }
 
-    /// Run `closure` on `args` as the bottom frame of an empty stack, to completion.
-    fn run_from(&mut self, closure: Value, args: &[Value]) -> Result<(), VmError> {
+    /// Make `closure`, called on `args`, the bottom frame of an empty stack, ready for
+    /// [`Vm::run`]. It fails, leaving the stack as it was, when `closure` is not a closure or
+    /// `args` do not fit its parameters, so nothing has run yet.
+    fn enter_closure(&mut self, closure: Value, args: &[Value]) -> Result<(), VmError> {
         let Some(proto) = self
             .heap
             .get::<Closure>(closure)
@@ -517,25 +519,33 @@ impl Vm {
         };
         self.check_scheme_arity(&proto, args.len())?;
         self.enter_bottom_frame(closure, proto, args, None);
-        self.run()
+        Ok(())
     }
 
     /// An evaluation is dead once an error ended it: run the `after` thunks of the extents it
     /// was still inside, innermost first, each from the stack the previous run left empty.
     /// `%unwind-all` removes a record before running its thunk, so a thunk that fails is
     /// skipped by the next run rather than retried, and an error from a run is dropped in
-    /// favor of the one that killed the evaluation.
+    /// favor of the one that killed the evaluation. A thunk that keeps re-entering extents
+    /// keeps this loop going, like any other infinite loop.
+    ///
+    /// Two states give up instead, leaving the wind list empty: a list whose head is not a
+    /// pair, which `%unwind-all` could not take a record from, and a `%unwind-all` that cannot
+    /// be entered. Each would repeat forever with no record removed. A program cannot cause
+    /// either: only a broken VM invariant, or an embedder's native storing a malformed list
+    /// through [`NativeCtx::winds`].
     fn unwind_dead_evaluation(&mut self) {
         while !self.state.winds.is_null() {
-            let before = self.state.winds;
             let unwind_all = self.state.unwind_all;
-            let ran = self.run_from(unwind_all, &[]);
-            self.clear_stack();
-            // A run that fails without removing a record would fail the same way forever;
-            // only a ruse bug can do that, and giving up beats hanging the embedder.
-            if ran.is_err() && self.state.winds == before {
+            let is_pair = self.heap.get::<Pair>(self.state.winds).is_some();
+            if !is_pair || self.enter_closure(unwind_all, &[]).is_err() {
                 self.state.winds = Value::NIL;
+                return;
             }
+            // Once entered over a pair, the run removes the head record before anything in
+            // it can fail, so each run makes progress whatever its outcome.
+            let _ = self.run();
+            self.clear_stack();
         }
     }
 
@@ -2502,16 +2512,43 @@ mod tests {
         assert_eq!(written(&vm, v), "(1 2 3 4 5 6 7 8 9)");
     }
 
-    /// Only a ruse bug can make `%unwind-all` fail without removing a record, so the
-    /// stand-in here is a boot closure that is not one.
+    /// What an embedder's native could do through `NativeCtx::winds`.
+    fn corrupt_winds(ctx: &mut NativeCtx<'_>, _: &[Value]) -> Result<Value, VmError> {
+        *ctx.winds = Value::fixnum(5).unwrap();
+        internal_res("corrupted winds")
+    }
+
+    /// Both states in which unwinding cannot make progress end it with the original error,
+    /// an empty wind list, and a VM that still evaluates.
     #[test]
-    fn unwinding_gives_up_when_a_run_fails_without_removing_a_record() {
+    fn unwinding_gives_up_on_a_wind_list_that_is_not_a_list() {
         let mut vm = quiet_vm();
-        let record = vm.heap.cons(Value::FALSE, Value::NIL);
-        vm.state.winds = vm.heap.cons(record, Value::NIL);
-        vm.state.unwind_all = Value::UNDEFINED;
-        vm.unwind_dead_evaluation();
+        vm.register_native("corrupt-winds", 0, Some(0), corrupt_winds);
+        let Err(error::RuseError::Vm(e)) = vm.eval_str("(corrupt-winds)") else {
+            panic!("expected a VM error");
+        };
+        assert_eq!(
+            e.kind,
+            VmErrorKind::Internal {
+                detail: "corrupted winds".to_string()
+            }
+        );
         assert!(vm.state.winds.is_null());
+        assert_eq!(eval(&mut vm, "(+ 1 1)").as_fixnum(), Some(2));
+    }
+
+    #[test]
+    fn unwinding_gives_up_when_the_boot_closure_cannot_be_entered() {
+        let mut vm = quiet_vm();
+        vm.state.unwind_all = Value::UNDEFINED;
+        let Err(error::RuseError::Vm(e)) =
+            vm.eval_str("(dynamic-wind (lambda () #f) (lambda () (car '())) (lambda () #f))")
+        else {
+            panic!("expected a VM error");
+        };
+        assert!(matches!(e.kind, VmErrorKind::WrongType { op: "car", .. }));
+        assert!(vm.state.winds.is_null());
+        assert_eq!(eval(&mut vm, "(+ 1 1)").as_fixnum(), Some(2));
     }
 
     #[test]
