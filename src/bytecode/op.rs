@@ -206,8 +206,10 @@ ops! {
     0x37 PrimCall "PRIMCALL" Abc;
 
     // -------------------------------------------------------------- first-class control
-    /// `RA :=` a continuation snapshotting the fiber's frame, wind and handler stacks.
-    /// B and C unused.
+    /// `RA :=` the continuation of the current frame's call: a copy of the stack below this
+    /// frame, with the wind and handler lists. Invoking it with values behaves exactly as
+    /// if the frame returned them, any number of times. Touches no upvalue cell. Emitted
+    /// only by the prelude. B and C unused.
     0x38 CaptureCc "CAPTURECC" Abc;
     /// Push a dynamic-wind record: before-thunk RA, after-thunk RB. C unused.
     0x39 WindPush "WINDPUSH" Abc;

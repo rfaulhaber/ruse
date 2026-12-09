@@ -47,6 +47,16 @@
 //! block, since one can outgrow the window and a safepoint sits between the two
 //! instructions.
 //!
+//! # Continuations are stack copies
+//!
+//! `CAPTURECC` copies the registers and frames below the capturing frame into a heap
+//! [`Continuation`] and touches nothing else, upvalue cells included. Invoking one closes
+//! every open cell, replaces the register file and frame stack with the snapshot's, and
+//! delivers the arguments exactly as if the capturing frame had returned them. The copy is
+//! sound without recording cells because the compiler keeps every variable that changes
+//! after something can observe it in a heap cell, so a register a closure shares holds a
+//! value that is fixed from the moment the cell is made.
+//!
 //! # Collection happens only at the safepoint
 //!
 //! The top of the dispatch loop is the one place a collection runs (`roots::safepoint`),
@@ -69,7 +79,9 @@ use crate::rt;
 use crate::rt::prims::{NativeCtx, NativeFn, NativeImpl, PrimDef, PrimTable};
 use crate::span::Span;
 use crate::value::Value;
-use crate::value::object::{Closure, NativeProc, Symbol, UpvalueCell};
+use crate::value::object::{
+    Closure, Continuation, NativeProc, SavedFrame, Snapshot, Symbol, UpvalueCell,
+};
 
 use error::{VmError, VmErrorKind};
 use globals::Globals;
@@ -121,6 +133,11 @@ pub(crate) struct VmState {
     /// produced it (a `CALL` with `C=0`) until the one that consumes it takes it. It is
     /// part of the root set: a block can run past its frame's window.
     pub(crate) open_top: Option<usize>,
+    /// The dynamic-wind records in effect, innermost first, as a Scheme list. Both lists
+    /// are rooted and captured by every continuation, which reinstates them on invocation.
+    pub(crate) winds: Value,
+    /// The exception handlers in effect, innermost first, as a Scheme list.
+    pub(crate) handlers: Value,
     /// The previous top-level evaluation's values, kept rooted so an embedder-held
     /// [`Value`] from the last execution survives the next one's collections.
     pub(crate) last_results: Vec<Value>,
@@ -142,6 +159,7 @@ enum Flow {
 enum Callee {
     Closure(Rc<Proto>),
     Native(u32),
+    Continuation,
     NotCallable,
 }
 
@@ -197,6 +215,8 @@ impl Vm {
                 open_upvals: Vec::new(),
                 globals,
                 open_top: None,
+                winds: Value::NIL,
+                handlers: Value::NIL,
                 last_results: Vec::new(),
                 compiled: None,
             },
@@ -423,6 +443,8 @@ impl Vm {
 
         self.state.regs.clear();
         self.state.open_top = None;
+        self.state.winds = Value::NIL;
+        self.state.handlers = Value::NIL;
         self.state
             .regs
             .resize(usize::from(proto.max_window), Value::UNDEFINED);
@@ -811,7 +833,10 @@ impl Vm {
             }
 
             // ------------------------------------------------------ first-class control
-            Op::CaptureCc => return unimplemented_op("continuations (CAPTURECC)", "M7"),
+            Op::CaptureCc => {
+                let k = self.capture();
+                self.set_reg(base + a, k);
+            }
             Op::WindPush | Op::WindPop => {
                 return unimplemented_op("dynamic-wind (WINDPUSH/WINDPOP)", "M7");
             }
@@ -865,6 +890,11 @@ impl Vm {
                 let result = self.run_native(index, base + a + 1, nargs)?;
                 self.deliver(result.values(), base + a, c)?;
                 Ok(Flow::Continue)
+            }
+            // The calling frame is abandoned along with the rest of the current stack.
+            Callee::Continuation => {
+                let args = self.arg_block(base + a + 1, nargs)?;
+                self.invoke_continuation(callee, &args)
             }
             Callee::NotCallable => VmErrorKind::NotCallable {
                 got: rt::type_name(&self.heap, callee),
@@ -921,6 +951,10 @@ impl Vm {
                 let result = self.run_native(index, base + a + 1, nargs)?;
                 self.return_values(result.values())
             }
+            Callee::Continuation => {
+                let args = self.arg_block(base + a + 1, nargs)?;
+                self.invoke_continuation(callee, &args)
+            }
             Callee::NotCallable => VmErrorKind::NotCallable {
                 got: rt::type_name(&self.heap, callee),
             }
@@ -964,6 +998,106 @@ impl Vm {
             site,
         });
         Ok(Flow::Continue)
+    }
+
+    /// `CAPTURECC`: the continuation of the current frame's call, as a copy of everything
+    /// below that frame. Only the frame's callers can read what is saved, because the call
+    /// that made the frame is what the continuation resumes; the frame's own registers stay
+    /// out of it, and no upvalue cell is touched.
+    fn capture(&mut self) -> Value {
+        let state = &self.state;
+        // `step` only runs over a live frame, so the empty arm just keeps this total.
+        let (below, capturing_base, ret) = match state.frames.split_last() {
+            Some((top, below)) => (
+                below,
+                top.base,
+                // The bottom frame's descriptor is a placeholder: returning from it ends the
+                // evaluation, so a continuation made there has no frame to deliver to.
+                (!below.is_empty()).then_some((top.ret_base, top.nresults)),
+            ),
+            None => (&[][..], 0, None),
+        };
+        let snapshot = Snapshot {
+            // Frame entry sizes the register file over every live window, so the capturing
+            // frame's base is always inside it.
+            regs: state
+                .regs
+                .get(..capturing_base)
+                .unwrap_or(state.regs.as_slice())
+                .to_vec(),
+            frames: below
+                .iter()
+                .map(|f| SavedFrame {
+                    proto: Rc::clone(&f.proto),
+                    closure: f.closure,
+                    base: f.base,
+                    pc: f.pc,
+                    ret_base: f.ret_base,
+                    nresults: f.nresults,
+                    site: f.site,
+                })
+                .collect(),
+            ret,
+            winds: state.winds,
+            handlers: state.handlers,
+        };
+        self.heap.continuation(snapshot)
+    }
+
+    /// Make `k`'s snapshot the running state and deliver `args` to it, as if the frame that
+    /// captured `k` had returned them. The current stack is abandoned.
+    ///
+    /// Every open cell closes first, at its register's current value: the register file is
+    /// about to be overwritten, and a cell left open would read the snapshot's word instead.
+    /// Nothing is re-opened afterwards. A closed cell and its register cannot disagree on
+    /// anything a program can observe, because the compiler boxes every variable that
+    /// changes once a closure can see it.
+    fn invoke_continuation(&mut self, k: Value, args: &[Value]) -> Result<Flow, VmError> {
+        self.close_upvals_from(0);
+        let Some(continuation) = self.heap.get::<Continuation>(k) else {
+            return internal("continuation invoked through a non-continuation");
+        };
+        let snapshot = &continuation.snapshot;
+        let state = &mut self.state;
+        state.regs.clear();
+        state.regs.extend_from_slice(&snapshot.regs);
+        state.frames.clear();
+        state.frames.extend(snapshot.frames.iter().map(|f| Frame {
+            proto: Rc::clone(&f.proto),
+            closure: f.closure,
+            base: f.base,
+            pc: f.pc,
+            ret_base: f.ret_base,
+            nresults: f.nresults,
+            site: f.site,
+        }));
+        // A live frame's whole window is always inside the register file, and a lower
+        // frame's window can reach past the top frame's, so every restored frame is covered.
+        // What the snapshot did not save is dead in its owner and reads as `undefined`.
+        let window_end = state
+            .frames
+            .iter()
+            .map(|f| f.base + usize::from(f.proto.max_window))
+            .max()
+            .unwrap_or(0);
+        if state.regs.len() < window_end {
+            state.regs.resize(window_end, Value::UNDEFINED);
+        }
+        state.open_top = None;
+        state.winds = snapshot.winds;
+        state.handlers = snapshot.handlers;
+        match snapshot.ret {
+            Some((ret_base, nresults)) => {
+                self.deliver(args, ret_base, nresults)?;
+                Ok(Flow::Continue)
+            }
+            // Captured in the bottom frame: the evaluation that made it finishes with these.
+            None => {
+                self.state.last_results.clear();
+                self.state.last_results.extend_from_slice(args);
+                Ok(Flow::Done)
+            }
+        }
     }
 
     /// Return the `n` registers starting at absolute index `first` from the current frame.
@@ -1095,6 +1229,9 @@ impl Vm {
         }
         if let Some(native) = self.heap.get::<NativeProc>(callee) {
             return Callee::Native(native.index);
+        }
+        if self.heap.get::<Continuation>(callee).is_some() {
+            return Callee::Continuation;
         }
         Callee::NotCallable
     }
@@ -1521,7 +1658,7 @@ mod tests {
     fn future_milestone_opcodes_are_typed_refusals() {
         let proto = Rc::new(Proto {
             code: vec![
-                Insn::iabc(Op::CaptureCc, 0, 0, 0),
+                Insn::iabc(Op::WindPush, 0, 0, 0),
                 Insn::iabc(Op::Return1, 0, 0, 0),
             ],
             max_window: 1,
@@ -2258,5 +2395,53 @@ mod tests {
                 name: "%never-returns".to_string()
             }
         );
+    }
+
+    #[test]
+    fn a_live_continuation_survives_a_collection_and_is_reentered() {
+        let mut vm = quiet_vm();
+        eval(&mut vm, "(define k #f)");
+        // After the first evaluation, the continuation's saved registers are the list's only root.
+        eval(
+            &mut vm,
+            "(define (f) (let ((kept (list 'kept))) (cons (call/cc (lambda (c) (set! k c) 1)) kept)))",
+        );
+        eval(&mut vm, "(f)");
+        roots::safepoint(&mut vm.heap, &vm.state);
+        let v = eval(&mut vm, "(k 5)");
+        assert_eq!(written(&vm, v), "(5 kept)");
+    }
+
+    /// `a`'s window is wider than the frame `b` that holds the continuation, so restoring
+    /// only the top frame's window would leave the register file too short for `a`'s later
+    /// registers.
+    #[test]
+    fn a_continuation_restores_every_frames_window() {
+        let mut vm = quiet_vm();
+        eval(&mut vm, "(define k #f)");
+        eval(
+            &mut vm,
+            "(define (b) (+ 1 (call/cc (lambda (c) (set! k c) 1))))",
+        );
+        eval(&mut vm, "(define (a) (b) (list 1 2 3 4 5 6 7 8 9))");
+        eval(&mut vm, "(a)");
+        let v = eval(&mut vm, "(k 5)");
+        assert_eq!(written(&vm, v), "(1 2 3 4 5 6 7 8 9)");
+    }
+
+    #[test]
+    fn dropped_continuations_are_collected() {
+        let mut vm = quiet_vm();
+        let rounds = if cfg!(miri) { 50 } else { 5_000 };
+        eval(
+            &mut vm,
+            "(define (spin n) (if (= n 0) 'done (begin (call/cc (lambda (k) k)) (spin (- n 1)))))",
+        );
+        eval(&mut vm, "(spin 1)");
+        roots::safepoint(&mut vm.heap, &vm.state);
+        let baseline = vm.heap.live_objects();
+        eval(&mut vm, &format!("(spin {rounds})"));
+        roots::safepoint(&mut vm.heap, &vm.state);
+        assert!(vm.heap.live_objects() <= baseline + 16);
     }
 }

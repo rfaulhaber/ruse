@@ -482,7 +482,7 @@ fn n_procedure_p(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmErr
     let tag = ctx.heap.tag_of(arg(args, 0));
     Ok(Value::boolean(matches!(
         tag,
-        Some(HeapTag::Closure | HeapTag::NativeProc)
+        Some(HeapTag::Closure | HeapTag::NativeProc | HeapTag::Continuation)
     )))
 }
 

@@ -53,3 +53,14 @@
         (if (%any-null? lists)
             (if #f #f)
             (begin (apply f (%cars lists)) (loop (%cdrs lists)))))))
+
+;; The user holds only the wrapper, never the continuation itself. Calling it never
+;; returns, so the VM discards the caller's stack instead of keeping frames nothing can
+;; return into.
+(define (call-with-current-continuation proc)
+  (let ((k (%capture)))
+    (proc (lambda results
+            (%never-returns)
+            (%apply k results)))))
+
+(define call/cc call-with-current-continuation)

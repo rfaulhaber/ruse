@@ -18,6 +18,7 @@ use num_bigint::BigInt;
 use crate::bytecode::Proto;
 use crate::gc::Tracer;
 use crate::num::{BigRational, Complex};
+use crate::span::Span;
 use crate::value::Value;
 use crate::value::layout::{GcHeader, HeapTag};
 
@@ -679,5 +680,91 @@ unsafe impl HeapObject for NativeProc {
 
     fn extra_bytes(&self) -> usize {
         self.name.len()
+    }
+}
+
+/// One saved activation of a [`Snapshot`]: the VM's frame fields, mirrored here because
+/// this module must not depend on the VM.
+pub struct SavedFrame {
+    /// The code the frame was running.
+    pub proto: Rc<Proto>,
+    /// The callee closure, or `undefined` for a top-level chunk.
+    pub closure: Value,
+    /// Absolute index of the frame's `r0`.
+    pub base: usize,
+    /// Index of the next instruction to execute.
+    pub pc: usize,
+    /// Where the frame's results land in its caller's window.
+    pub ret_base: usize,
+    /// The `CALL`'s C operand, which shapes how results are delivered.
+    pub nresults: u8,
+    /// The user call the frame served, when its prototype carries no span table.
+    pub site: Option<Span>,
+}
+
+/// The control state a continuation reinstates: everything below the capturing frame.
+pub struct Snapshot {
+    /// `regs[..capturing_frame.base]`: everything the capturing frame's callers can still read.
+    pub regs: Vec<Value>,
+    /// The frames below the capturing frame, bottom first.
+    pub frames: Vec<SavedFrame>,
+    /// The capturing frame's `(ret_base, nresults)`; `None` when it was the bottom frame.
+    pub ret: Option<(usize, u8)>,
+    /// The wind list at capture.
+    pub winds: Value,
+    /// The handler list at capture.
+    pub handlers: Value,
+}
+
+/// A first-class continuation: a copy of the stack below the frame that captured it.
+///
+/// Immutable once built, so every re-entry starts from the same state. The copy owns its
+/// buffers and shares the frames' prototypes by `Rc`, which is why the sweep has to run its
+/// `Drop`.
+#[repr(C)]
+pub struct Continuation {
+    pub(crate) header: GcHeader,
+    /// The saved control state.
+    pub snapshot: Snapshot,
+}
+
+impl Continuation {
+    pub(crate) fn new(snapshot: Snapshot) -> Self {
+        Self {
+            header: GcHeader::unlinked(HeapTag::Continuation),
+            snapshot,
+        }
+    }
+}
+
+impl Header for Continuation {
+    fn header_mut(&mut self) -> &mut GcHeader {
+        &mut self.header
+    }
+}
+
+// SAFETY: `#[repr(C)]` with `GcHeader` first, asserted in `layout`, and `TAG` is the tag
+// the allocator writes into that header. `trace_fields` reports every saved register, each
+// saved frame's closure and prototype-tree constants, and the wind and handler lists, which
+// together are all the `Value`s a snapshot holds.
+unsafe impl HeapObject for Continuation {
+    const TAG: HeapTag = HeapTag::Continuation;
+
+    fn trace_fields(&self, tracer: &mut Tracer<'_>) {
+        let snapshot = &self.snapshot;
+        for &v in &snapshot.regs {
+            tracer.mark(v);
+        }
+        for frame in &snapshot.frames {
+            tracer.mark(frame.closure);
+            frame.proto.trace_values(tracer);
+        }
+        tracer.mark(snapshot.winds);
+        tracer.mark(snapshot.handlers);
+    }
+
+    fn extra_bytes(&self) -> usize {
+        self.snapshot.regs.capacity() * size_of::<Value>()
+            + self.snapshot.frames.capacity() * size_of::<SavedFrame>()
     }
 }

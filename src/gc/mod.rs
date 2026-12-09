@@ -37,8 +37,8 @@ use crate::num::Num;
 use crate::value::Value;
 use crate::value::layout::{Color, GcHeader, HeapTag};
 use crate::value::object::{
-    Bignum, Bytevector, Closure, Compnum, CompnumRepr, HeapObject, NativeProc, Pair, Ratnum,
-    Record, RecordType, Str, Symbol, UpvalueCell, Vector, set_header,
+    Bignum, Bytevector, Closure, Compnum, CompnumRepr, Continuation, HeapObject, NativeProc, Pair,
+    Ratnum, Record, RecordType, Snapshot, Str, Symbol, UpvalueCell, Vector, set_header,
 };
 
 /// Floor for the collection threshold: below this, collecting costs more than the memory it
@@ -219,6 +219,12 @@ impl Heap {
             "a closure must capture exactly what its prototype's descriptor table declares"
         );
         self.alloc(Closure::new(proto, upvals))
+    }
+
+    /// Allocate a continuation over `snapshot`. The object owns the copy, so its buffers
+    /// count toward the collection trigger and every capture is paid for there.
+    pub(crate) fn continuation(&mut self, snapshot: Snapshot) -> Value {
+        self.alloc(Continuation::new(snapshot))
     }
 
     /// Allocate a record instance of `rtype`.
@@ -414,9 +420,10 @@ impl Heap {
     ///
     /// A no-op today, because a stop-the-world collector re-marks from the roots every time
     /// and cannot observe a mutation mid-mark. It exists so that `SETCAR`, `SETCDR`,
-    /// `VECSET`, `SETUPVAL` and `SETGLOBAL` are written with the call in place from their
-    /// first line: an incremental or generational collector needs a barrier at exactly those
-    /// five sites, and retrofitting them is how collectors acquire their subtlest bugs.
+    /// `VECSET`, `SETUPVAL`, `SETGLOBAL` and the `%cell-set!` native are written with the
+    /// call in place from their first line: an incremental or generational collector needs a
+    /// barrier at exactly those six sites, and retrofitting them is how collectors acquire
+    /// their subtlest bugs.
     #[inline]
     pub fn wb(&mut self, container: Value, new: Value) {
         let _ = (container, new);
@@ -632,6 +639,7 @@ unsafe fn trace_object(p: *mut GcHeader, tracer: &mut Tracer<'_>) {
             HeapTag::NativeProc => (*p.cast::<NativeProc>()).trace_fields(tracer),
             HeapTag::Ratnum => (*p.cast::<Ratnum>()).trace_fields(tracer),
             HeapTag::Compnum => (*p.cast::<Compnum>()).trace_fields(tracer),
+            HeapTag::Continuation => (*p.cast::<Continuation>()).trace_fields(tracer),
         }
     }
 }
@@ -667,6 +675,7 @@ unsafe fn drop_object(p: *mut GcHeader) {
             HeapTag::NativeProc => drop_as::<NativeProc>(p),
             HeapTag::Ratnum => drop_as::<Ratnum>(p),
             HeapTag::Compnum => drop_as::<Compnum>(p),
+            HeapTag::Continuation => drop_as::<Continuation>(p),
         }
     }
 }
@@ -706,6 +715,7 @@ unsafe fn object_bytes(p: *mut GcHeader) -> usize {
             HeapTag::NativeProc => size_as::<NativeProc>(p),
             HeapTag::Ratnum => size_as::<Ratnum>(p),
             HeapTag::Compnum => size_as::<Compnum>(p),
+            HeapTag::Continuation => size_as::<Continuation>(p),
         }
     }
 }
@@ -722,6 +732,7 @@ unsafe fn size_as<T: HeapObject>(p: *mut GcHeader) -> usize {
 mod tests {
     use super::*;
     use crate::num::BigRational;
+    use crate::value::object::SavedFrame;
     use crate::value::{FIXNUM_MAX, FIXNUM_MIN};
 
     /// A root set built from a plain vector of values, which is the shape the VM's register
@@ -1327,5 +1338,49 @@ mod tests {
 
         assert_eq!(collect(&mut heap, &Roots(vec![f])).freed, 0);
         assert_eq!(collect(&mut heap, &()).freed, 1);
+    }
+
+    /// A continuation is the only root of what its snapshot saved, and sweeping it must run
+    /// the snapshot's `Drop`, which is what releases the prototypes the frames shared.
+    #[test]
+    fn continuations_trace_their_snapshot_and_release_it_on_sweep() {
+        let mut heap = Heap::new();
+
+        let register = heap.string("saved register");
+        let closure = heap.closure(Rc::new(Proto::default()), vec![]);
+        let konst = heap.string("frame constant");
+        let winds = heap.cons(Value::TRUE, Value::NIL);
+        let handlers = heap.cons(Value::FALSE, Value::NIL);
+        let proto = Rc::new(Proto {
+            consts: vec![konst],
+            ..Proto::default()
+        });
+        let k = heap.continuation(Snapshot {
+            regs: vec![register],
+            frames: vec![SavedFrame {
+                proto: Rc::clone(&proto),
+                closure,
+                base: 0,
+                pc: 0,
+                ret_base: 0,
+                nresults: 2,
+                site: None,
+            }],
+            ret: None,
+            winds,
+            handlers,
+        });
+        assert_eq!(heap.tag_of(k), Some(HeapTag::Continuation));
+        assert_eq!(Rc::strong_count(&proto), 2);
+
+        // Only the continuation is rooted; everything else is reached through it.
+        assert_eq!(collect(&mut heap, &Roots(vec![k])).freed, 0);
+        for saved in [register, closure, konst, winds, handlers] {
+            assert!(heap.contains(saved));
+        }
+
+        assert_eq!(collect(&mut heap, &()).freed, 6);
+        assert_eq!(heap.live_objects(), 0);
+        assert_eq!(Rc::strong_count(&proto), 1);
     }
 }

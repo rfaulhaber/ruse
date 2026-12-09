@@ -48,7 +48,7 @@ pub fn type_name(heap: &Heap, v: Value) -> &'static str {
         Some(HeapTag::Symbol) => "symbol",
         Some(HeapTag::Vector) => "vector",
         Some(HeapTag::Bytevector) => "bytevector",
-        Some(HeapTag::Closure | HeapTag::NativeProc) => "procedure",
+        Some(HeapTag::Closure | HeapTag::NativeProc | HeapTag::Continuation) => "procedure",
         Some(HeapTag::UpvalueCell) => "upvalue cell",
         Some(HeapTag::Bignum | HeapTag::Ratnum | HeapTag::Compnum) => "number",
         Some(HeapTag::Record) => "record",

@@ -161,6 +161,7 @@ fn atom(heap: &Heap, v: Value, style: Style, out: &mut String) {
             None => out.push_str("#<procedure>"),
         },
         Some(HeapTag::UpvalueCell) => out.push_str("#<upvalue>"),
+        Some(HeapTag::Continuation) => out.push_str("#<continuation>"),
         Some(HeapTag::Record) => out.push_str("#<record>"),
         Some(HeapTag::RecordType) => out.push_str("#<record-type>"),
         // Pairs and vectors were handled structurally above.

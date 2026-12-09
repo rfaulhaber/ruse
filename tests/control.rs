@@ -389,3 +389,135 @@ fn let_values_inits_do_not_see_the_names_being_bound() {
         "(1 2)"
     );
 }
+
+#[test]
+fn continuations_escape_and_reenter() {
+    let mut vm = vm();
+    for (src, want) in [
+        ("(+ 1 (call/cc (lambda (k) (+ 10 (k 1)))))", "2"),
+        ("(call-with-current-continuation (lambda (k) 5))", "5"),
+        (
+            "(call/cc (lambda (break) (for-each (lambda (x) (if (< x 0) (break x))) '(1 -2 3)) 'none))",
+            "-2",
+        ),
+        // An assigned variable survives re-entry because it lives in a cell.
+        (
+            "(let ((count 0)) (let ((k (call/cc (lambda (c) c)))) (set! count (+ count 1)) (if (< count 3) (k k) count)))",
+            "3",
+        ),
+        // Value counts are checked on invocation exactly as on return.
+        (
+            "(call-with-values (lambda () (call/cc (lambda (k) (k 1 2)))) list)",
+            "(1 2)",
+        ),
+        ("((lambda () (call/cc (lambda (k) (k 1 2))) 'ok))", "ok"),
+    ] {
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
+    assert_eq!(
+        vm_kind(&eval_err(&mut vm, "(+ 1 (call/cc (lambda (k) (k 1 2))))")),
+        &VmErrorKind::WrongValueCount {
+            expected: 1,
+            got: 2
+        }
+    );
+}
+
+#[test]
+fn a_continuation_from_an_earlier_form_finishes_that_form() {
+    let mut vm = vm();
+    eval(&mut vm, "(define k #f)");
+    assert_eq!(
+        show(&mut vm, "(+ 1 (call/cc (lambda (c) (set! k c) 1)))"),
+        "2"
+    );
+    // The current form is abandoned; the earlier form's value is this evaluation's result.
+    assert_eq!(show(&mut vm, "(k 10)"), "11");
+    assert_eq!(show(&mut vm, "((lambda () (k 20) 'unreached))"), "21");
+    // Each form of a top-level begin is its own extent, so evaluation goes on with the next.
+    assert_eq!(show(&mut vm, "(begin (k 30) 'next)"), "next");
+    assert_eq!(show(&mut vm, "(+ 1 1)"), "2");
+}
+
+#[test]
+fn call_cc_calls_its_argument_in_tail_position() {
+    let mut vm = vm();
+    vm.set_frame_limit(50);
+    eval(
+        &mut vm,
+        "(define (loop n) (if (= n 0) 'done (call/cc (lambda (k) (loop (- n 1))))))",
+    );
+    assert_eq!(show(&mut vm, "(loop 100000)"), "done");
+}
+
+#[test]
+fn the_store_survives_reentry() {
+    for (src, want) in [
+        (
+            "(define kk #f) (define stash '()) \
+             (define (test) \
+               (letrec* ((x (begin \
+                              (call/cc (lambda (k) (set! kk k))) \
+                              (set! stash (cons (lambda () x) stash)) \
+                              (if (null? (cdr stash)) (kk #f)) \
+                              42))) \
+                 (map (lambda (f) (f)) stash))) \
+             (test)",
+            "(42 42)",
+        ),
+        (
+            "(define k #f) (define log '()) \
+             (let ((a 0) (b (call/cc (lambda (c) (set! k c) 0)))) \
+               (set! a (+ a 1)) (set! log (cons a log)) \
+               (if (< b 2) (k (+ b 1)))) \
+             log",
+            "(1 1 1)",
+        ),
+        (
+            "(define (t) (let ((x 0) (k #f) (n 0)) (let ((get (lambda () x))) \
+               (call/cc (lambda (c) (set! k c))) (set! x (+ x 1)) (set! n (+ n 1)) \
+               (if (< n 3) (k #f)) (list x (get))))) (t)",
+            "(3 3)",
+        ),
+        (
+            "(define (t) (define k #f) (define n 0) (define (f) (g)) (define (g) n) \
+               (call/cc (lambda (c) (set! k c))) (set! n (+ n 1)) (if (< n 3) (k #f)) (f)) (t)",
+            "3",
+        ),
+        (
+            "(define kmid #f) (define r1 #f) \
+             (let ((r (map (lambda (x) (call/cc (lambda (k) (if (= x 2) (set! kmid k)) x))) '(1 2 3)))) \
+               (if r1 (list r1 r) (begin (set! r1 r) (kmid 10))))",
+            "((1 2 3) (1 10 3))",
+        ),
+        (
+            "(define k #f) (define n 0) (define log '()) \
+             (define (run) \
+               (for-each (lambda (x) (call/cc (lambda (c) (if (= x 2) (set! k c)))) (set! log (cons x log))) '(1 2 3)) \
+               (set! n (+ n 1)) (if (< n 2) (k #f)) (reverse log)) \
+             (run)",
+            "(1 2 3 2 3)",
+        ),
+    ] {
+        let mut vm = vm();
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
+}
+
+#[test]
+fn mondo_bizarro_prints_11213() {
+    let sink = Sink::default();
+    let mut vm = Vm::with_output(Box::new(sink.clone()));
+    eval(
+        &mut vm,
+        "(define (mondo-bizarro)
+           (let ((k (call/cc (lambda (c) c))))
+             (display 1)
+             (call/cc (lambda (c) (k c)))
+             (display 2)
+             (call/cc (lambda (c) (k c)))
+             (display 3)))
+         (mondo-bizarro)",
+    );
+    assert_eq!(sink.text(), "11213");
+}
