@@ -14,6 +14,10 @@
 //! with `RETURN1`, so the verifier's you-may-not-fall-off-the-end rule holds by
 //! construction.
 //!
+//! A variable the boxing pass marked lives in a heap cell its register (or upvalue) points
+//! at: reads and writes are `PRIMCALL`s of the `%cell-ref` and `%cell-set!` natives, and a
+//! `let`, parameter or `letrec` binding makes its cell with `%make-cell`.
+//!
 //! Primitive calls compile three ways, best first, all gated on the name being neither
 //! lexically bound nor redefined ([`Globals::is_pristine_builtin`]): a dedicated opcode
 //! (`ADD`, `CAR`, …), a `PRIMCALL` into the native table, or — for anything shadowed,
@@ -34,7 +38,8 @@ use crate::value::Value;
 use crate::value::layout::HeapTag;
 use crate::vm::globals::{Globals, alias};
 
-use super::ir::{Intrinsic, Ir, IrLambda, lower_toplevel};
+use super::boxing::mark_boxed;
+use super::ir::{Intrinsic, Ir, IrBinding, IrLambda, lower_toplevel};
 use super::{CompileError, ss};
 
 /// Compile one top-level form into a verified-shape chunk prototype. `prelude` selects
@@ -46,7 +51,8 @@ pub(crate) fn compile_expr(
     expr: &Expr,
     prelude: bool,
 ) -> Result<Rc<Proto>, CompileError> {
-    let ir = lower_toplevel(expr, prelude)?;
+    let mut ir = lower_toplevel(expr, prelude)?;
+    mark_boxed(&mut ir);
     let mut c = Compiler {
         heap,
         globals,
@@ -83,11 +89,13 @@ enum Mode {
 /// region, where the register still holds the black hole; a direct (same-function) read
 /// of such a binding is the forward reference R7RS calls an error, caught here at
 /// compile time. Captures from nested lambdas are exempt — they read at run time,
-/// where the VM's black-hole check takes over.
+/// where the VM's black-hole check takes over. A `boxed` binding's register holds the
+/// cell that holds the variable, and every read and write goes through it.
 struct Binding {
     name: String,
     reg: u8,
     initialized: bool,
+    boxed: bool,
 }
 
 /// One lexical scope: its bindings, the first register it owns, and whether any of its
@@ -100,20 +108,29 @@ struct Scope {
 }
 
 impl Scope {
-    fn new(base: u8, names: impl IntoIterator<Item = (String, u8)>) -> Self {
+    fn new(base: u8, names: impl IntoIterator<Item = (String, u8, bool)>) -> Self {
         Self {
             base,
             captured: false,
             bindings: names
                 .into_iter()
-                .map(|(name, reg)| Binding {
+                .map(|(name, reg, boxed)| Binding {
                     name,
                     reg,
                     initialized: true,
+                    boxed,
                 })
                 .collect(),
         }
     }
+}
+
+/// One captured variable: the name it is captured under, where the value comes from, and
+/// whether the captured register holds a cell rather than the variable itself.
+struct Capture {
+    name: String,
+    desc: UpvalDesc,
+    boxed: bool,
 }
 
 /// Per-function compilation state: Lua's `FuncState`.
@@ -130,11 +147,10 @@ struct Func {
     protos: Vec<Rc<Proto>>,
     /// Lexical scopes, innermost last.
     scopes: Vec<Scope>,
-    /// This function's upvalues in capture order: the name, and where the value comes
-    /// from — [`Proto::upvals`] in the making. Name-keyed dedup is sound because a
-    /// nested function is compiled at one point in its parent, where each free name
-    /// resolves to exactly one binding.
-    upvals: Vec<(String, UpvalDesc)>,
+    /// This function's upvalues in capture order — [`Proto::upvals`] in the making.
+    /// Name-keyed dedup is sound because a nested function is compiled at one point in
+    /// its parent, where each free name resolves to exactly one binding.
+    upvals: Vec<Capture>,
     /// First free register; temporaries are allocated here and released by mark.
     freereg: u8,
     max_window: u8,
@@ -148,7 +164,7 @@ impl Func {
             name: self.name,
             code: self.code,
             consts: self.consts,
-            upvals: self.upvals.into_iter().map(|(_, desc)| desc).collect(),
+            upvals: self.upvals.into_iter().map(|c| c.desc).collect(),
             protos: self.protos,
             nparams: self.nparams,
             has_rest: self.has_rest,
@@ -171,9 +187,12 @@ impl Func {
     }
 }
 
+/// What a name denotes at a use site. `boxed` marks a variable whose register (or upvalue)
+/// holds a cell, so a read is `%cell-ref` and a `set!` is `%cell-set!`.
+#[derive(Clone, Copy)]
 enum Resolved {
-    Local(u8),
-    Upval(u8),
+    Local { reg: u8, boxed: bool },
+    Upval { index: u8, boxed: bool },
     Global,
 }
 
@@ -242,24 +261,27 @@ impl Compiler<'_> {
                     span: ss(span),
                 });
             }
-            return Ok(Resolved::Local(b.reg));
+            return Ok(Resolved::Local {
+                reg: b.reg,
+                boxed: b.boxed,
+            });
         }
         let top = self.funcs.len().saturating_sub(1);
         match self.find_upval(top, name, span)? {
-            Some(u) => Ok(Resolved::Upval(u)),
+            Some((index, boxed)) => Ok(Resolved::Upval { index, boxed }),
             None => Ok(Resolved::Global),
         }
     }
 
-    /// An *initialized* binding in the current function, if any — the fast path for
-    /// in-place operands and tail returns. Uninitialized `letrec*` bindings are
+    /// An *initialized*, unboxed binding in the current function, if any — the fast path
+    /// for in-place operands and tail returns. Uninitialized `letrec*` bindings are
     /// invisible here so their references route through [`Compiler::resolve`], which
-    /// reports them.
+    /// reports them, and a boxed binding's register holds a cell, not its value.
     fn peek_local(&mut self, name: &str) -> Option<u8> {
         self.funcs
             .last()?
             .lookup(name)
-            .filter(|(_, b)| b.initialized)
+            .filter(|(_, b)| b.initialized && !b.boxed)
             .map(|(_, b)| b.reg)
     }
 
@@ -267,15 +289,21 @@ impl Compiler<'_> {
     /// down the chain (Lua's `singlevaraux`). A binding found in an enclosing function
     /// becomes `ParentLocal` there and `ParentUpval` in every function between; the
     /// scope that owns the register is flagged as captured so its exit closes the cell.
+    /// Returns the upvalue's index and whether the binding it captures is boxed.
     /// Recursion depth is lexical nesting depth, bounded by the reader's own recursion.
     fn find_upval(
         &mut self,
         fi: usize,
         name: &str,
         span: Span,
-    ) -> Result<Option<u8>, CompileError> {
-        if let Some(i) = self.funcs[fi].upvals.iter().position(|(n, _)| n == name) {
-            return Ok(Some(i as u8));
+    ) -> Result<Option<(u8, bool)>, CompileError> {
+        if let Some((i, c)) = self.funcs[fi]
+            .upvals
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.name == name)
+        {
+            return Ok(Some((i as u8, c.boxed)));
         }
         if fi == 0 {
             return Ok(None);
@@ -287,17 +315,17 @@ impl Compiler<'_> {
                 for b in scope.bindings.iter().rev() {
                     if b.name == name {
                         scope.captured = true;
-                        found = Some(b.reg);
+                        found = Some((b.reg, b.boxed));
                         break 'scopes;
                     }
                 }
             }
             found
         };
-        let desc = match parent_reg {
-            Some(reg) => UpvalDesc::ParentLocal(reg),
+        let (desc, boxed) = match parent_reg {
+            Some((reg, boxed)) => (UpvalDesc::ParentLocal(reg), boxed),
             None => match self.find_upval(fi - 1, name, span)? {
-                Some(u) => UpvalDesc::ParentUpval(u),
+                Some((u, boxed)) => (UpvalDesc::ParentUpval(u), boxed),
                 None => return Ok(None),
             },
         };
@@ -309,8 +337,12 @@ impl Compiler<'_> {
                 span: ss(span),
             });
         }
-        f.upvals.push((name.to_string(), desc));
-        Ok(Some((f.upvals.len() - 1) as u8))
+        f.upvals.push(Capture {
+            name: name.to_string(),
+            desc,
+            boxed,
+        });
+        Ok(Some(((f.upvals.len() - 1) as u8, boxed)))
     }
 
     /// A binding (initialized or not) in an *enclosing* function — capturable, and
@@ -469,13 +501,19 @@ impl Compiler<'_> {
             }
             Ir::Var(name, span) => {
                 match self.resolve(name, *span)? {
-                    Resolved::Local(r) => {
-                        if r != dst {
-                            self.emit(Insn::iabc(Op::Move, dst, r, 0), *span);
+                    Resolved::Local { reg, boxed: false } => {
+                        if reg != dst {
+                            self.emit(Insn::iabc(Op::Move, dst, reg, 0), *span);
                         }
                     }
-                    Resolved::Upval(u) => {
-                        self.emit(Insn::iabc(Op::GetUpval, dst, u, 0), *span);
+                    Resolved::Upval {
+                        index,
+                        boxed: false,
+                    } => {
+                        self.emit(Insn::iabc(Op::GetUpval, dst, index, 0), *span);
+                    }
+                    cell @ (Resolved::Local { .. } | Resolved::Upval { .. }) => {
+                        self.emit_cell_ref(cell, dst, *span)?;
                     }
                     Resolved::Global => self.emit_get_global(name, dst, *span)?,
                 }
@@ -483,22 +521,17 @@ impl Compiler<'_> {
             }
             Ir::Set { name, value, span } => {
                 match self.resolve(name, *span)? {
-                    Resolved::Local(r) => {
-                        self.expr(value, r, Mode::Value)?;
-                        // Destinations are allocated below locals, so dst == r cannot
-                        // happen; the guard keeps a future refactor from clobbering the
-                        // freshly set variable with the unspecified result.
-                        if dst != r {
-                            self.emit_load_value(Value::UNSPECIFIED, dst, *span)?;
-                        }
-                    }
-                    Resolved::Upval(u) => {
-                        let m = self.mark();
-                        let tv = self.alloc(*span)?;
-                        self.expr(value, tv, Mode::Value)?;
-                        self.emit(Insn::iabc(Op::SetUpval, tv, u, 0), *span);
-                        self.free_to(m);
+                    cell @ (Resolved::Local { boxed: true, .. }
+                    | Resolved::Upval { boxed: true, .. }) => {
+                        self.emit_cell_set(cell, value, *span)?;
                         self.emit_load_value(Value::UNSPECIFIED, dst, *span)?;
+                    }
+                    // Marking boxes every assigned local, so an unboxed one here means
+                    // the pass and the emitter disagree about the scope structure.
+                    Resolved::Local { .. } | Resolved::Upval { .. } => {
+                        return Err(CompileError::Internal {
+                            detail: format!("`set!` of `{name}`, a local that was not boxed"),
+                        });
                     }
                     Resolved::Global => {
                         let m = self.mark();
@@ -538,10 +571,17 @@ impl Compiler<'_> {
             } => {
                 let m = self.mark();
                 let mut names = Vec::with_capacity(bindings.len());
-                for (name, init) in bindings {
+                for b in bindings {
                     let r = self.alloc(*span)?;
-                    self.expr(init, r, Mode::Value)?;
-                    names.push((name.clone(), r));
+                    self.expr(&b.init, r, Mode::Value)?;
+                    names.push((b.name.clone(), r, b.boxed));
+                }
+                // R7RS creates a `let`'s locations once every init has run, so a
+                // continuation re-entering a later init must find fresh cells here.
+                for &(_, r, boxed) in &names {
+                    if boxed {
+                        self.emit_make_cell(r, *span)?;
+                    }
                 }
                 self.func().scopes.push(Scope::new(m, names));
                 let terminated = self.body(body, dst, mode, *span);
@@ -625,10 +665,11 @@ impl Compiler<'_> {
     /// each binding usable as its init completes. A same-function reference to a
     /// not-yet-marked binding is a compile-time [`CompileError::PrematureReference`];
     /// references from nested lambdas capture the register and are policed at run time
-    /// by `GETUPVAL`'s black-hole check.
+    /// by `GETUPVAL`'s black-hole check — or, for a boxed binding, by `%cell-ref`: its
+    /// cell holds the black hole from scope entry and receives the init's value.
     fn letrec(
         &mut self,
-        bindings: &[(String, Ir)],
+        bindings: &[IrBinding],
         body: &[Ir],
         dst: u8,
         mode: Mode,
@@ -636,9 +677,12 @@ impl Compiler<'_> {
     ) -> Result<bool, CompileError> {
         let m = self.mark();
         let mut regs = Vec::with_capacity(bindings.len());
-        for _ in bindings {
+        for b in bindings {
             let r = self.alloc(span)?;
             self.emit_load_value(Value::UNDEFINED, r, span)?;
+            if b.boxed {
+                self.emit_make_cell(r, span)?;
+            }
             regs.push(r);
         }
         let scope = Scope {
@@ -647,16 +691,22 @@ impl Compiler<'_> {
             bindings: bindings
                 .iter()
                 .zip(&regs)
-                .map(|((name, _), &reg)| Binding {
-                    name: name.clone(),
+                .map(|(b, &reg)| Binding {
+                    name: b.name.clone(),
                     reg,
                     initialized: false,
+                    boxed: b.boxed,
                 })
                 .collect(),
         };
         self.func().scopes.push(scope);
-        for (i, (_, init)) in bindings.iter().enumerate() {
-            let compiled = self.expr(init, regs[i], Mode::Value);
+        for (i, (b, &reg)) in bindings.iter().zip(&regs).enumerate() {
+            let compiled = if b.boxed {
+                let cell = Resolved::Local { reg, boxed: true };
+                self.emit_cell_set(cell, &b.init, b.init.span())
+            } else {
+                self.expr(&b.init, reg, Mode::Value).map(|_| ())
+            };
             if let Err(e) = compiled {
                 self.func().scopes.pop();
                 return Err(e);
@@ -671,6 +721,75 @@ impl Compiler<'_> {
         self.exit_scope(&terminated, span);
         self.free_to(m);
         terminated
+    }
+
+    // ------------------------------------------------------------ cells
+
+    /// The `PRIMCALL` index of a cell native. Found by table name, not through a global,
+    /// so prelude and user code reach the same entry and no binding can intercept it.
+    fn cell_native(&self, name: &str) -> Result<u8, CompileError> {
+        self.prims
+            .lookup(name)
+            .and_then(|(index, _)| u8::try_from(index).ok())
+            .ok_or_else(|| CompileError::Internal {
+                detail: format!("the cell native `{name}` is missing from the primitive table"),
+            })
+    }
+
+    /// Replace the value in `reg` with a fresh cell holding it.
+    fn emit_make_cell(&mut self, reg: u8, span: Span) -> Result<(), CompileError> {
+        let native = self.cell_native("%make-cell")?;
+        let m = self.mark();
+        let ra = self.alloc(span)?;
+        let arg = self.alloc(span)?;
+        self.emit(Insn::iabc(Op::Move, arg, reg, 0), span);
+        self.emit(Insn::iabc(Op::PrimCall, ra, 2, native), span);
+        self.emit(Insn::iabc(Op::Move, reg, ra, 0), span);
+        self.free_to(m);
+        Ok(())
+    }
+
+    /// Load the cell a boxed variable lives in.
+    fn emit_cell_fetch(&mut self, var: Resolved, dst: u8, span: Span) -> Result<(), CompileError> {
+        match var {
+            Resolved::Local { reg, .. } => self.emit(Insn::iabc(Op::Move, dst, reg, 0), span),
+            Resolved::Upval { index, .. } => {
+                self.emit(Insn::iabc(Op::GetUpval, dst, index, 0), span);
+            }
+            Resolved::Global => {
+                return Err(CompileError::Internal {
+                    detail: "a global variable has no cell".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a boxed variable into `dst`.
+    fn emit_cell_ref(&mut self, var: Resolved, dst: u8, span: Span) -> Result<(), CompileError> {
+        let native = self.cell_native("%cell-ref")?;
+        let m = self.mark();
+        let ra = self.alloc(span)?;
+        let cell = self.alloc(span)?;
+        self.emit_cell_fetch(var, cell, span)?;
+        self.emit(Insn::iabc(Op::PrimCall, ra, 2, native), span);
+        self.emit(Insn::iabc(Op::Move, dst, ra, 0), span);
+        self.free_to(m);
+        Ok(())
+    }
+
+    /// Store the value of `value` into a boxed variable's cell.
+    fn emit_cell_set(&mut self, var: Resolved, value: &Ir, span: Span) -> Result<(), CompileError> {
+        let native = self.cell_native("%cell-set!")?;
+        let m = self.mark();
+        let ra = self.alloc(span)?;
+        let cell = self.alloc(span)?;
+        let v = self.alloc(span)?;
+        self.emit_cell_fetch(var, cell, span)?;
+        self.expr(value, v, Mode::Value)?;
+        self.emit(Insn::iabc(Op::PrimCall, ra, 3, native), span);
+        self.free_to(m);
+        Ok(())
     }
 
     // ------------------------------------------------------------ if
@@ -760,13 +879,12 @@ impl Compiler<'_> {
         })
     }
 
-    /// An operand for a three-address instruction: a local's own register when the
-    /// expression is just that local, a fresh temporary otherwise.
+    /// An operand for a three-address instruction: an unboxed local's own register when
+    /// the expression is just that local, a fresh temporary otherwise.
     ///
-    /// Reading a local in place means a `set!` in a *later* operand is visible to it —
-    /// `(+ x (begin (set! x 99) 1))` sees 99. That is a legal R7RS outcome (§4.1.3
-    /// leaves operand evaluation order unspecified, and this matches evaluating `x`
-    /// last), and it is the same trade Lua's compiler makes for the same win.
+    /// Reading a local in place is sound because every `set!` target is boxed: nothing
+    /// evaluated between the read and its use can change an unboxed register. A boxed
+    /// variable takes the temporary, so it is read at its place in the operand order.
     fn operand(&mut self, ir: &Ir) -> Result<u8, CompileError> {
         if let Ir::Var(name, _) = ir
             && let Some(r) = self.peek_local(name)
@@ -820,13 +938,14 @@ impl Compiler<'_> {
                 span: ss(l.span),
             });
         }
+        let boxed = |i: usize| l.boxed_params.get(i).copied().unwrap_or(false);
         let names = l
             .params
             .iter()
             .cloned()
             .chain(l.rest.clone())
             .enumerate()
-            .map(|(i, p)| (p, i as u8));
+            .map(|(i, p)| (p, i as u8, boxed(i)));
         let scope = Scope::new(0, names);
         self.funcs.push(Func {
             name: l.name.clone(),
@@ -838,6 +957,11 @@ impl Compiler<'_> {
             ..Func::default()
         });
 
+        // The VM has already collected the rest list and nothing has run that could
+        // observe a parameter's register, so every boxed parameter is wrapped first.
+        for i in (0..total).filter(|&i| boxed(i)) {
+            self.emit_make_cell(i as u8, l.span)?;
+        }
         let dst = self.alloc(l.span)?;
         self.body(&l.body, dst, Mode::Tail, l.span)?;
 
@@ -1135,8 +1259,8 @@ impl Compiler<'_> {
 
     /// Left fold of a licensed n-ary arithmetic primitive (n ≥ 2). Intermediates
     /// accumulate in a reserved temporary; only the final instruction writes `dst`, so
-    /// `dst` may alias an operand register (a local being assigned) without clobbering
-    /// it early. The first element is taken in place — a local operand needs no MOVE.
+    /// `dst` may alias an operand register without clobbering it early. The first element
+    /// is taken in place — a local operand needs no MOVE.
     fn fold(&mut self, op: Op, args: &[Ir], dst: u8, span: Span) -> Result<(), CompileError> {
         let m = self.mark();
         let acc = self.alloc(span)?;

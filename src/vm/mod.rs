@@ -1369,6 +1369,55 @@ mod tests {
         assert_eq!(v.as_fixnum(), Some(42));
     }
 
+    /// The compiler writes captured variables through cells, not `SETUPVAL`, but the
+    /// opcode keeps its meaning: through an open cell it writes the owner's register,
+    /// through a closed one the cell itself.
+    #[test]
+    fn setupval_still_writes_through_open_and_closed_cells() {
+        let capturing = |code: Vec<Insn>| {
+            Rc::new(Proto {
+                code,
+                upvals: vec![UpvalDesc::ParentLocal(0)],
+                max_window: 1,
+                ..Proto::default()
+            })
+        };
+        // `(lambda () (set! v (+ v 1)))` over the parent's r0, and a reader of it.
+        let bump = capturing(vec![
+            Insn::iabc(Op::GetUpval, 0, 0, 0),
+            Insn::iabc(Op::AddI, 0, 0, 1),
+            Insn::iabc(Op::SetUpval, 0, 0, 0),
+            Insn::iabc(Op::Return1, 0, 0, 0),
+        ]);
+        let get = capturing(vec![
+            Insn::iabc(Op::GetUpval, 0, 0, 0),
+            Insn::iabc(Op::Return1, 0, 0, 0),
+        ]);
+        let mut vm = quiet_vm();
+        let keys = [vm.heap_mut().symbol("bump"), vm.heap_mut().symbol("get")];
+        let main = Rc::new(Proto {
+            code: vec![
+                Insn::iasbx(Op::LoadI, 0, 1),
+                Insn::iabx(Op::Closure, 1, 1),
+                Insn::iabx(Op::Closure, 2, 0),
+                // The callee's window starts just above it, so both closures sit below.
+                Insn::iabc(Op::Call, 2, 1, 1),
+                Insn::iabx(Op::SetGlobal, 2, 0),
+                Insn::iabx(Op::SetGlobal, 1, 1),
+                Insn::iabc(Op::Return1, 0, 0, 0),
+            ],
+            consts: keys.to_vec(),
+            protos: vec![bump, get],
+            max_window: 3,
+            ..Proto::default()
+        });
+        // The first bump ran while r0's cell was open, so r0 itself holds its result.
+        let open = vm.execute(main).unwrap();
+        assert_eq!(open.as_fixnum(), Some(2));
+        // `execute` has returned, so the cell is closed: the next bump writes the cell.
+        assert_eq!(eval(&mut vm, "(bump) (get)").as_fixnum(), Some(3));
+    }
+
     #[test]
     fn div_and_quot_dispatch_to_the_runtime() {
         let run = |op: Op, x: i16, y: i16| {

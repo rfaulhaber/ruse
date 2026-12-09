@@ -1,0 +1,26 @@
+---
+source: tests/compile.rs
+expression: "compile_text(&mut vm, src)"
+---
+; proto main: nparams=0 has_rest=false window=8 consts=1 upvals=0 protos=1
+0000  LOADIMM     r1, undefined
+0001  MOVE        r3, r1
+0002  PRIMCALL    r2, 2, 102            ; prim 102, 1 arg
+0003  MOVE        r1, r2
+0004  MOVE        r3, r1
+0005  GETGLOBAL   r6, k0                ; f
+0006  CLOSURE     r7, p0
+0007  CALL        r6, 2, 1              ; 1 arg, 0 results
+0008  LOADI       r4, 42
+0009  PRIMCALL    r2, 3, 104            ; prim 104, 2 args
+0010  MOVE        r3, r1
+0011  PRIMCALL    r2, 2, 103            ; prim 103, 1 arg
+0012  MOVE        r0, r2
+0013  RETURN1     r0
+
+; proto main.p0: nparams=0 has_rest=false window=3 consts=0 upvals=1 protos=0
+;   u0 <- parent local r1
+0000  GETUPVAL    r2, u0
+0001  PRIMCALL    r1, 2, 103            ; prim 103, 1 arg
+0002  MOVE        r0, r1
+0003  RETURN1     r0

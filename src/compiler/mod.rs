@@ -11,6 +11,7 @@
 //! in-flight constants need no rooting while the compiler runs. Once the prototype is
 //! executing, the frame's `Rc<Proto>` (traced by the VM's root set) keeps them alive.
 
+mod boxing;
 mod emit;
 mod ir;
 

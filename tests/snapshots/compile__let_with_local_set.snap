@@ -2,9 +2,20 @@
 source: tests/compile.rs
 expression: "compile_text(&mut vm, src)"
 ---
-; proto main: nparams=0 has_rest=false window=5 consts=0 upvals=0 protos=0
+; proto main: nparams=0 has_rest=false window=11 consts=0 upvals=0 protos=0
 0000  LOADI       r1, 1
 0001  LOADI       r2, 2
-0002  ADD         r1, r1, r2
-0003  LOADIMM     r3, unspecified
-0004  RETURN1     r1
+0002  MOVE        r4, r1
+0003  PRIMCALL    r3, 2, 102            ; prim 102, 1 arg
+0004  MOVE        r1, r3
+0005  MOVE        r5, r1
+0006  MOVE        r10, r1
+0007  PRIMCALL    r9, 2, 103            ; prim 103, 1 arg
+0008  MOVE        r8, r9
+0009  ADD         r6, r8, r2
+0010  PRIMCALL    r4, 3, 104            ; prim 104, 2 args
+0011  LOADIMM     r3, unspecified
+0012  MOVE        r4, r1
+0013  PRIMCALL    r3, 2, 103            ; prim 103, 1 arg
+0014  MOVE        r0, r3
+0015  RETURN1     r0

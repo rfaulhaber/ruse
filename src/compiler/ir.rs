@@ -59,7 +59,7 @@ pub(crate) enum Ir {
         span: Span,
     },
     Let {
-        bindings: Vec<(String, Ir)>,
+        bindings: Vec<IrBinding>,
         body: Vec<Ir>,
         span: Span,
     },
@@ -67,7 +67,7 @@ pub(crate) enum Ir {
     /// left-to-right into black-holed registers. `letrec`, internal defines and the
     /// loops of named `let`/`do` all lower to this.
     LetRec {
-        bindings: Vec<(String, Ir)>,
+        bindings: Vec<IrBinding>,
         body: Vec<Ir>,
         span: Span,
     },
@@ -103,6 +103,25 @@ const INTRINSICS: &[(&str, Intrinsic, usize)] = &[
     ("%apply", Intrinsic::Apply, 2),
 ];
 
+/// One binding of a [`Ir::Let`] or [`Ir::LetRec`].
+pub(crate) struct IrBinding {
+    pub(crate) name: String,
+    pub(crate) init: Ir,
+    /// Whether the variable lives in a heap cell rather than its register. Lowering leaves
+    /// this false; [`boxing::mark_boxed`](super::boxing::mark_boxed) decides.
+    pub(crate) boxed: bool,
+}
+
+impl IrBinding {
+    pub(crate) fn new(name: String, init: Ir) -> Self {
+        Self {
+            name,
+            init,
+            boxed: false,
+        }
+    }
+}
+
 pub(crate) struct IrLambda {
     /// The defined name, when `define` sugar supplied one; prototypes carry it for
     /// listings and arity errors.
@@ -110,8 +129,32 @@ pub(crate) struct IrLambda {
     pub(crate) params: Vec<String>,
     /// The rest parameter of a variadic lambda; extra arguments arrive in it as a list.
     pub(crate) rest: Option<String>,
+    /// Per parameter, then the rest parameter if any: whether it lives in a heap cell.
+    /// Lowering leaves these false; [`boxing::mark_boxed`](super::boxing::mark_boxed)
+    /// decides.
+    pub(crate) boxed_params: Vec<bool>,
     pub(crate) body: Vec<Ir>,
     pub(crate) span: Span,
+}
+
+impl IrLambda {
+    pub(crate) fn new(
+        name: Option<String>,
+        params: Vec<String>,
+        rest: Option<String>,
+        body: Vec<Ir>,
+        span: Span,
+    ) -> Self {
+        let boxed_params = vec![false; params.len() + usize::from(rest.is_some())];
+        Self {
+            name,
+            params,
+            rest,
+            boxed_params,
+            body,
+            span,
+        }
+    }
 }
 
 impl Ir {
@@ -725,7 +768,7 @@ impl Lowerer {
             for d in defs {
                 let name = d.name.clone();
                 let value = me.lower_pending(d)?;
-                bindings.push((name, value));
+                bindings.push(IrBinding::new(name, value));
             }
             let body = me.sequence(rest)?;
             Ok(vec![Ir::LetRec {
@@ -862,13 +905,7 @@ impl Lowerer {
         }
         self.with_scope(all, |me| {
             let body = me.body_ir(body, span)?;
-            Ok(Ir::Lambda(IrLambda {
-                name,
-                params,
-                rest,
-                body,
-                span,
-            }))
+            Ok(Ir::Lambda(IrLambda::new(name, params, rest, body, span)))
         })
     }
 
@@ -938,9 +975,9 @@ impl Lowerer {
                 let mut bindings = Vec::with_capacity(pairs.len());
                 for (name, init) in pairs {
                     let init = self.form(init, false)?;
-                    bindings.push((name, init));
+                    bindings.push(IrBinding::new(name, init));
                 }
-                let names = bindings.iter().map(|(n, _)| n.clone()).collect();
+                let names = bindings.iter().map(|b| b.name.clone()).collect();
                 let body = self.with_scope(names, |me| me.body_ir(&elems[2..], span))?;
                 Ok(Ir::Let {
                     bindings,
@@ -990,7 +1027,7 @@ impl Lowerer {
             me.lambda_parts(Some(name.clone()), params, None, body, span)
         })?;
         Ok(Ir::LetRec {
-            bindings: vec![(name.clone(), lambda)],
+            bindings: vec![IrBinding::new(name.clone(), lambda)],
             body: vec![Ir::Call {
                 head: Box::new(Ir::Var(name.clone(), *nspan)),
                 args: inits,
@@ -1055,7 +1092,7 @@ impl Lowerer {
         let inner =
             self.with_scope(vec![name.clone()], |me| me.let_star_chain(rest, body, span))?;
         Ok(Ir::Let {
-            bindings: vec![(name.clone(), init)],
+            bindings: vec![IrBinding::new(name.clone(), init)],
             body: vec![inner],
             span,
         })
@@ -1087,7 +1124,7 @@ impl Lowerer {
                 {
                     l.name = Some(name.clone());
                 }
-                bindings.push((name, init));
+                bindings.push(IrBinding::new(name, init));
             }
             let body = me.body_ir(body, span)?;
             Ok(Ir::LetRec {
@@ -1157,9 +1194,9 @@ impl Lowerer {
         {
             let mut lowered = Vec::with_capacity(bindings.len());
             for (name, b) in names.into_iter().zip(bindings) {
-                lowered.push((name.clone(), self.form(b.init, false)?));
+                lowered.push(IrBinding::new(name.clone(), self.form(b.init, false)?));
             }
-            let scope = lowered.iter().map(|(n, _)| n.clone()).collect();
+            let scope = lowered.iter().map(|b| b.name.clone()).collect();
             let body = self.with_scope(scope, |me| me.body_ir(body, span))?;
             return Ok(Ir::Let {
                 bindings: lowered,
@@ -1182,7 +1219,7 @@ impl Lowerer {
         let mut ir = Ir::Let {
             bindings: renames
                 .into_iter()
-                .map(|(name, temp)| (name, Ir::Var(temp, span)))
+                .map(|(name, temp)| IrBinding::new(name, Ir::Var(temp, span)))
                 .collect(),
             body,
             span,
@@ -1190,7 +1227,7 @@ impl Lowerer {
         for (init, params, rest, stage_span) in stages.into_iter().rev() {
             ir = match (params.as_slice(), &rest) {
                 ([temp], None) => Ir::Let {
-                    bindings: vec![(temp.clone(), init)],
+                    bindings: vec![IrBinding::new(temp.clone(), init)],
                     body: vec![ir],
                     span: stage_span,
                 },
@@ -1220,7 +1257,7 @@ impl Lowerer {
         let inner = self.with_scope(first.names(), |me| me.let_values_chain(rest, body, span))?;
         Ok(match first.single() {
             Some(name) => Ir::Let {
-                bindings: vec![(name.clone(), init)],
+                bindings: vec![IrBinding::new(name.clone(), init)],
                 body: vec![inner],
                 span,
             },
@@ -1262,7 +1299,7 @@ impl Lowerer {
                 let init = self.form(e, false)?;
                 let rest = self.or_chain(rest, span)?;
                 Ok(Ir::Let {
-                    bindings: vec![(t.clone(), init)],
+                    bindings: vec![IrBinding::new(t.clone(), init)],
                     body: vec![Ir::If {
                         cond: Box::new(Ir::Var(t.clone(), span)),
                         then: Box::new(Ir::Var(t, span)),
@@ -1376,7 +1413,7 @@ impl Lowerer {
                 let test = self.form(test, false)?;
                 let rest = self.cond_clauses(rest, span)?;
                 Ok(Ir::Let {
-                    bindings: vec![(t.clone(), test)],
+                    bindings: vec![IrBinding::new(t.clone(), test)],
                     body: vec![Ir::If {
                         cond: Box::new(Ir::Var(t.clone(), *cspan)),
                         then: Box::new(Ir::Var(t, *cspan)),
@@ -1392,7 +1429,7 @@ impl Lowerer {
                 let recv = self.form(recv, false)?;
                 let rest = self.cond_clauses(rest, span)?;
                 Ok(Ir::Let {
-                    bindings: vec![(t.clone(), test)],
+                    bindings: vec![IrBinding::new(t.clone(), test)],
                     body: vec![Ir::If {
                         cond: Box::new(Ir::Var(t.clone(), *cspan)),
                         then: Box::new(Ir::Call {
@@ -1430,7 +1467,7 @@ impl Lowerer {
         let k = self.gensym("case");
         let dispatch = self.case_clauses(&k, &elems[2..], span)?;
         Ok(Ir::Let {
-            bindings: vec![(k, key)],
+            bindings: vec![IrBinding::new(k, key)],
             body: vec![dispatch],
             span,
         })
@@ -1602,11 +1639,11 @@ impl Lowerer {
                     args: steps,
                     span,
                 });
-                Ok(Ir::Lambda(IrLambda {
-                    name: Some("do-loop".to_string()),
-                    params: params.clone(),
-                    rest: None,
-                    body: vec![Ir::If {
+                Ok(Ir::Lambda(IrLambda::new(
+                    Some("do-loop".to_string()),
+                    params.clone(),
+                    None,
+                    vec![Ir::If {
                         cond,
                         then: Box::new(result),
                         els: Some(Box::new(Ir::Begin {
@@ -1616,12 +1653,12 @@ impl Lowerer {
                         span,
                     }],
                     span,
-                }))
+                )))
             })
         })?;
 
         Ok(Ir::LetRec {
-            bindings: vec![(loop_name.clone(), lambda)],
+            bindings: vec![IrBinding::new(loop_name.clone(), lambda)],
             body: vec![Ir::Call {
                 head: Box::new(Ir::Var(loop_name, span)),
                 args: inits,
@@ -1888,20 +1925,8 @@ fn values_call(
     body: Vec<Ir>,
     span: Span,
 ) -> Ir {
-    let producer = Ir::Lambda(IrLambda {
-        name: None,
-        params: Vec::new(),
-        rest: None,
-        body: vec![init],
-        span,
-    });
-    let consumer = Ir::Lambda(IrLambda {
-        name: None,
-        params,
-        rest,
-        body,
-        span,
-    });
+    let producer = Ir::Lambda(IrLambda::new(None, Vec::new(), None, vec![init], span));
+    let consumer = Ir::Lambda(IrLambda::new(None, params, rest, body, span));
     Ir::Call {
         head: Box::new(Ir::Var(alias("call-with-values"), span)),
         args: vec![producer, consumer],

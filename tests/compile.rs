@@ -41,8 +41,8 @@ const SNIPPETS: &[(&str, &str)] = &[
     ("higher_order_heads_stay_calls", "((if #f + *) 3 4)"),
     ("nested_lambdas", "(lambda (x) (lambda (y) 7))"),
     ("set_global_probes_boundness", "(set! x 1)"),
-    // The spec §6.2 exit-criterion program: a capture descriptor on the child, GETUPVAL/
-    // SETUPVAL through the cell, and the let-scope close before the fall-through return.
+    // The spec §6.2 exit-criterion program: a capture descriptor on the child, and `n`
+    // boxed by the parent and read and written through its cell by the child.
     (
         "make_counter_closure",
         "(define (make-counter) (let ((n 0)) (lambda () (set! n (+ n 1)) n)))",
@@ -78,6 +78,18 @@ const SNIPPETS: &[(&str, &str)] = &[
     (
         "let_values_two_formals",
         "(let-values (((a b) (f))) (+ a b))",
+    ),
+    // An assigned parameter lives in a cell made by the prologue; the closure captures
+    // the register holding the cell and reads and writes through it.
+    (
+        "boxed_capture",
+        "(lambda (n) (lambda () (set! n (+ n 1)) n))",
+    ),
+    // `x` is captured inside its own init, which is not a lambda: a cell holds the black
+    // hole from scope entry and the init stores through it.
+    (
+        "letrec_capture_before_init",
+        "(letrec* ((x (begin (f (lambda () x)) 42))) x)",
     ),
 ];
 

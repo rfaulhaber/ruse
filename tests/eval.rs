@@ -373,6 +373,48 @@ fn nested_lambdas_capture_through_the_chain() {
     assert_eq!(v, fix(42));
 }
 
+/// Variables that live in heap cells — the assigned ones, and `letrec` bindings captured
+/// before their initialization — read, write and share exactly as register variables do.
+#[test]
+fn boxed_variables_behave_like_variables() {
+    let mut vm = vm();
+    for (src, want) in [
+        ("(let ((x 1) (y 2)) (set! x (+ x y)) x)", "3"),
+        (
+            "(define (mk) (let ((n 0)) (lambda () (set! n (+ n 1)) n))) (define c (mk)) (c) (c) (c)",
+            "3",
+        ),
+        ("((lambda (a . r) (set! r (cons a r)) r) 1 2 3)", "(1 2 3)"),
+        // A parameter that is assigned gets a fresh box on every call.
+        (
+            "(let loop ((i 0) (acc '())) (if (< i 3) (loop (+ i 1) (cons (lambda () (set! i (+ i 10)) i) acc)) (map (lambda (f) (f)) acc)))",
+            "(12 11 10)",
+        ),
+        (
+            "(letrec* ((x (list (lambda () x)))) (eq? x ((car x))))",
+            "#t",
+        ),
+        // The let-values family binds through lambdas and hidden bindings of its own.
+        (
+            "(let-values (((a b) (values 1 2))) (set! a 10) (+ a b))",
+            "12",
+        ),
+        (
+            "((lambda () (define-values (a b) (values 1 2)) (set! a 5) (+ a b)))",
+            "7",
+        ),
+    ] {
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
+    assert_eq!(
+        vm_kind(&eval_err(
+            &mut vm,
+            "(letrec ((x (begin ((lambda () x)) 1))) x)"
+        )),
+        &VmErrorKind::UninitializedVariable
+    );
+}
+
 // ---------------------------------------------------------------- M4: binding forms
 
 #[test]

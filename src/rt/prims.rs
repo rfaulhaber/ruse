@@ -22,6 +22,7 @@ use crate::rt;
 use crate::rt::write::Style;
 use crate::value::Value;
 use crate::value::layout::HeapTag;
+use crate::value::object::UpvalueCell;
 use crate::vm::error::{VmError, VmErrorKind};
 use crate::vm::globals::{Globals, alias};
 
@@ -164,6 +165,13 @@ pub fn install(prims: &mut PrimTable, heap: &mut Heap, globals: &mut Globals) {
         ("cddr", 1, Some(1), n_cddr),
         ("assq", 2, Some(2), n_assq),
     ];
+    // The cell natives behind boxed variables. The compiler reaches them by table index;
+    // their `%` names keep them off the public namespace.
+    let cell_defs: &[(&str, usize, Option<usize>, NativeFn)] = &[
+        ("%make-cell", 1, Some(1), n_make_cell),
+        ("%cell-ref", 1, Some(1), n_cell_ref),
+        ("%cell-set!", 2, Some(2), n_cell_set),
+    ];
     // The numeric surface follows the literal table so every earlier index stays put, and
     // the natives that return several values come after it.
     let one = defs
@@ -177,7 +185,10 @@ pub fn install(prims: &mut PrimTable, heap: &mut Heap, globals: &mut Globals) {
     let lists = list_defs
         .iter()
         .map(|&(name, min, max, func)| (name, min, max, NativeImpl::One(func)));
-    for (name, min, max, func) in one.chain(many).chain(lists) {
+    let cells = cell_defs
+        .iter()
+        .map(|&(name, min, max, func)| (name, min, max, NativeImpl::One(func)));
+    for (name, min, max, func) in one.chain(many).chain(lists).chain(cells) {
         let index = prims.register(PrimDef {
             name: name.to_string(),
             min_args: min,
@@ -368,6 +379,40 @@ fn n_assq(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
     rt::pairs::assq(ctx.heap, arg(args, 0), arg(args, 1))
 }
 
+// ---------------------------------------------------------------- cells
+
+/// A cell a native was handed that is not one. The cell natives are reachable only from
+/// compiler output, so this is a compiler bug rather than a user error.
+fn not_a_cell(op: &str, v: Value) -> VmError {
+    VmError::new(VmErrorKind::Internal {
+        detail: format!("{op} reached a non-cell ({v:?})"),
+    })
+}
+
+fn n_make_cell(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
+    Ok(ctx.heap.upvalue_cell(arg(args, 0)))
+}
+
+/// The cell holding `undefined` is a `letrec` binding whose init has not finished.
+fn n_cell_ref(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
+    let cell = arg(args, 0);
+    match ctx.heap.get::<UpvalueCell>(cell) {
+        Some(c) if c.value.is_undefined() => VmErrorKind::UninitializedVariable.err(),
+        Some(c) => Ok(c.value),
+        None => Err(not_a_cell("%cell-ref", cell)),
+    }
+}
+
+fn n_cell_set(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
+    let (cell, v) = (arg(args, 0), arg(args, 1));
+    match ctx.heap.get_mut::<UpvalueCell>(cell) {
+        Some(c) => c.value = v,
+        None => return Err(not_a_cell("%cell-set!", cell)),
+    }
+    ctx.heap.wb(cell, v);
+    Ok(Value::UNSPECIFIED)
+}
+
 // ---------------------------------------------------------------- equivalence
 
 fn n_eq(_ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
@@ -549,6 +594,56 @@ mod tests {
             .enumerate()
         {
             assert_eq!(index_of(name), Some(97 + offset as u32), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_cell_natives_follow_the_list_ones_and_stay_private() {
+        let (prims, mut heap, globals) = boot();
+        for (offset, name) in ["%make-cell", "%cell-ref", "%cell-set!"]
+            .into_iter()
+            .enumerate()
+        {
+            let index = prims.lookup(name).map(|(index, _)| index);
+            assert_eq!(index, Some(102 + offset as u32), "{name}");
+            assert!(globals.lookup_value(heap.symbol(name)).is_none(), "{name}");
+            assert!(
+                globals.lookup_value(heap.symbol(&alias(name))).is_some(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cell_holds_a_value_and_refuses_the_black_hole() {
+        let (prims, mut heap, mut globals) = boot();
+        let mut go = |name: &str, args: &[Value]| run(&prims, &mut heap, &mut globals, name, args);
+        let cell = go("%make-cell", &[fix(1)]).unwrap();
+        assert_eq!(go("%cell-ref", &[cell]).unwrap(), fix(1));
+        assert_eq!(
+            go("%cell-set!", &[cell, fix(2)]).unwrap(),
+            Value::UNSPECIFIED
+        );
+        assert_eq!(go("%cell-ref", &[cell]).unwrap(), fix(2));
+
+        let hole = go("%make-cell", &[Value::UNDEFINED]).unwrap();
+        assert_eq!(
+            go("%cell-ref", &[hole]).unwrap_err().kind,
+            VmErrorKind::UninitializedVariable
+        );
+        go("%cell-set!", &[hole, fix(3)]).unwrap();
+        assert_eq!(go("%cell-ref", &[hole]).unwrap(), fix(3));
+
+        // Not a cell: only a compiler bug can get this far.
+        for (name, args) in [
+            ("%cell-ref", vec![fix(0)]),
+            ("%cell-set!", vec![fix(0), fix(0)]),
+        ] {
+            let err = go(name, &args).unwrap_err();
+            assert!(
+                matches!(err.kind, VmErrorKind::Internal { .. }),
+                "{name}: {err}"
+            );
         }
     }
 
