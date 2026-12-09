@@ -279,14 +279,11 @@ fn compile_errors_name_their_milestone() {
         })
     ));
 
-    // let-values formals that need a real multiple-value producer defer to M7.
+    // Every let-values formals shape compiles: this reaches the runtime, where `f` is unbound.
     let err = eval_err(&mut vm, "(let-values (((a b) (f))) a)");
     assert!(matches!(
-        err,
-        RuseError::Compile(ruse::CompileError::Unsupported {
-            milestone: "M7",
-            ..
-        })
+        vm_kind(&err),
+        VmErrorKind::UnboundVariable { name } if name == "f"
     ));
 }
 

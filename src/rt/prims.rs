@@ -156,8 +156,16 @@ pub fn install(prims: &mut PrimTable, heap: &mut Heap, globals: &mut Globals) {
         ("list->vector", 1, Some(1), n_list_to_vector),
     ];
     let many_defs: &[(&str, usize, Option<usize>, NativeManyFn)] = &[("values", 0, None, n_values)];
+    // M7's list procedures, appended after the multi-valued natives.
+    let list_defs: &[(&str, usize, Option<usize>, NativeFn)] = &[
+        ("length", 1, Some(1), n_length),
+        ("reverse", 1, Some(1), n_reverse),
+        ("cadr", 1, Some(1), n_cadr),
+        ("cddr", 1, Some(1), n_cddr),
+        ("assq", 2, Some(2), n_assq),
+    ];
     // The numeric surface follows the literal table so every earlier index stays put, and
-    // the natives that return several values come last.
+    // the natives that return several values come after it.
     let one = defs
         .iter()
         .chain(rt::numeric::DEFS)
@@ -166,7 +174,10 @@ pub fn install(prims: &mut PrimTable, heap: &mut Heap, globals: &mut Globals) {
         .iter()
         .chain(rt::numeric::MANY_DEFS)
         .map(|&(name, min, max, func)| (name, min, max, NativeImpl::Many(func)));
-    for (name, min, max, func) in one.chain(many) {
+    let lists = list_defs
+        .iter()
+        .map(|&(name, min, max, func)| (name, min, max, NativeImpl::One(func)));
+    for (name, min, max, func) in one.chain(many).chain(lists) {
         let index = prims.register(PrimDef {
             name: name.to_string(),
             min_args: min,
@@ -334,6 +345,27 @@ fn n_append(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
 fn n_list_to_vector(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
     let elems = rt::pairs::list_elements(ctx.heap, "list->vector", arg(args, 0))?;
     Ok(ctx.heap.vector(elems))
+}
+
+fn n_length(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
+    let n = rt::pairs::length(ctx.heap, arg(args, 0))?;
+    Ok(ctx.heap.integer(i64::try_from(n).unwrap_or(i64::MAX)))
+}
+
+fn n_reverse(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
+    rt::pairs::reverse(ctx.heap, arg(args, 0))
+}
+
+fn n_cadr(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
+    rt::pairs::cadr(ctx.heap, arg(args, 0))
+}
+
+fn n_cddr(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
+    rt::pairs::cddr(ctx.heap, arg(args, 0))
+}
+
+fn n_assq(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
+    rt::pairs::assq(ctx.heap, arg(args, 0), arg(args, 1))
 }
 
 // ---------------------------------------------------------------- equivalence
@@ -504,6 +536,19 @@ mod tests {
             );
             let v = globals.lookup_value(sym).expect("bound");
             assert_eq!(heap.tag_of(v), Some(HeapTag::NativeProc));
+        }
+    }
+
+    #[test]
+    fn the_list_natives_follow_the_multi_valued_ones() {
+        let (prims, ..) = boot();
+        let index_of = |name: &str| prims.lookup(name).map(|(index, _)| index);
+        assert_eq!(index_of("exact-integer-sqrt"), Some(96));
+        for (offset, name) in ["length", "reverse", "cadr", "cddr", "assq"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(index_of(name), Some(97 + offset as u32), "{name}");
         }
     }
 

@@ -20,6 +20,7 @@
 
 use crate::ast::Expr;
 use crate::span::Span;
+use crate::vm::globals::alias;
 
 use super::{CompileError, ss};
 
@@ -41,8 +42,8 @@ pub(crate) enum Ir {
         args: Vec<Ir>,
         span: Span,
     },
-    /// Top-level definition. Lowering guarantees this never appears inside a body —
-    /// internal definitions become [`Ir::LetRec`].
+    /// Global definition. Internal definitions become [`Ir::LetRec`]; the one place this
+    /// sits inside a lambda is the consumer a top-level `define-values` lowers to.
     Define {
         name: String,
         value: Box<Ir>,
@@ -156,14 +157,69 @@ pub(crate) fn lower_toplevel(expr: &Expr, prelude: bool) -> Result<Ir, CompileEr
 enum DefBody<'a> {
     /// `(define name value)` — also `(define-values (name) value)`.
     Value(&'a Expr),
-    /// `(define-values name value)`: the single value, wrapped in a fresh list.
-    ValueAsList(&'a Expr),
     /// `(define (name . formals) body...)` sugar.
     Proc {
         params: Vec<String>,
         rest: Option<String>,
         body: &'a [Expr],
     },
+    /// The hidden binding a multi-variable `define-values` shares: all the values of
+    /// `value`, as one list `(formals... . rest)` — improper when there is a rest formal,
+    /// so the rest variable is the list's tail.
+    ValuesList {
+        formals: Vec<String>,
+        rest: Option<String>,
+        value: &'a Expr,
+    },
+    /// One variable of a `define-values`, read out of the hidden list: its `index`th
+    /// element, or the tail starting at `index` when `tail` is set.
+    ListPick {
+        list: String,
+        index: usize,
+        tail: bool,
+    },
+}
+
+/// A parsed `define-values`: the variables and the unlowered expression.
+struct ValuesDefinition<'a> {
+    params: Vec<String>,
+    rest: Option<String>,
+    value: &'a Expr,
+}
+
+impl ValuesDefinition<'_> {
+    /// The variable, when there is exactly one: it binds the value directly as `define`
+    /// does.
+    fn single(&self) -> Option<&String> {
+        match (self.params.as_slice(), &self.rest) {
+            ([name], None) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+/// One parsed `(formals init)` binding of the let-values family, its init not yet lowered.
+struct ValuesBinding<'a> {
+    params: Vec<String>,
+    rest: Option<String>,
+    init: &'a Expr,
+    span: Span,
+}
+
+impl ValuesBinding<'_> {
+    /// The variable, when there is exactly one: it binds the init's value directly as
+    /// `let` does.
+    fn single(&self) -> Option<&String> {
+        match (self.params.as_slice(), &self.rest) {
+            ([name], None) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Every variable the formals bind, in order.
+    fn names(&self) -> Vec<String> {
+        self.params.iter().chain(&self.rest).cloned().collect()
+    }
 }
 
 struct PendingDef<'a> {
@@ -399,14 +455,49 @@ impl Lowerer {
                 span: ss(span),
             });
         }
-        let pending = self.parse_define_values(elems, span)?;
-        let name = pending.name.clone();
-        let value = self.lower_pending(pending)?;
-        Ok(Ir::Define {
-            name,
-            value: Box::new(value),
+        let def = self.parse_define_values(elems, span)?;
+        if let Some(name) = def.single() {
+            let name = name.clone();
+            let pending = PendingDef {
+                name: name.clone(),
+                body: DefBody::Value(def.value),
+                span,
+            };
+            let value = self.lower_pending(pending)?;
+            return Ok(Ir::Define {
+                name,
+                value: Box::new(value),
+                span,
+            });
+        }
+        // The consumer receives the values in temporaries and defines each global from
+        // its own: the definitions are ordinary `Ir::Define`s, evaluated in order.
+        let init = self.form(def.value, false)?;
+        let names: Vec<String> = def.params.iter().chain(&def.rest).cloned().collect();
+        let temps: Vec<String> = names.iter().map(|_| self.gensym("value")).collect();
+        let mut body: Vec<Ir> = names
+            .into_iter()
+            .zip(&temps)
+            .map(|(name, temp)| Ir::Define {
+                name,
+                value: Box::new(Ir::Var(temp.clone(), span)),
+                span,
+            })
+            .collect();
+        if body.is_empty() {
+            body.push(Ir::Begin {
+                body: Vec::new(),
+                span,
+            });
+        }
+        let (param_temps, rest_temp) = temps.split_at(def.params.len());
+        Ok(values_call(
+            init,
+            param_temps.to_vec(),
+            rest_temp.first().cloned(),
+            body,
             span,
-        })
+        ))
     }
 
     /// Structurally parse one `define` form, without lowering its value — internal
@@ -464,42 +555,75 @@ impl Lowerer {
         }
     }
 
-    /// `define-values`, in the single-value slice M4 can honour: one required formal
-    /// binds the init's (sole) value; a lone rest formal binds the list of all of them.
-    /// Formals that need a different value count wait for M7's multiple values.
+    /// Structurally parse one `define-values` form, without lowering its value.
     fn parse_define_values<'a>(
         &mut self,
         elems: &'a [Expr],
         span: Span,
-    ) -> Result<PendingDef<'a>, CompileError> {
-        match elems {
-            [_, Expr::List(formals, _), value] => match formals.as_slice() {
-                [Expr::Symbol(name, _)] => Ok(PendingDef {
-                    name: name.clone(),
-                    body: DefBody::Value(value),
-                    span,
-                }),
-                _ => Err(CompileError::Unsupported {
-                    form: "define-values with other than one variable".to_string(),
-                    milestone: "M7",
-                    span: ss(span),
-                }),
-            },
-            [_, Expr::Symbol(name, _), value] => Ok(PendingDef {
-                name: name.clone(),
-                body: DefBody::ValueAsList(value),
-                span,
-            }),
-            _ => Err(CompileError::BadSyntax {
+    ) -> Result<ValuesDefinition<'a>, CompileError> {
+        let [_, formals, value] = elems else {
+            return Err(CompileError::BadSyntax {
                 form: "define-values",
-                detail: "expected (define-values (formals...) value)".to_string(),
+                detail: "expected (define-values formals value)".to_string(),
                 span: ss(span),
-            }),
+            });
+        };
+        let (params, rest) = values_formals(formals, "define-values")?;
+        Ok(ValuesDefinition {
+            params,
+            rest,
+            value,
+        })
+    }
+
+    /// Add the internal definitions one `define-values` makes to `defs`. A single variable
+    /// binds like `define`; any other shape binds one hidden name to the list of all the
+    /// values, and each variable then picks its share out of that list.
+    fn push_values_defs<'a>(
+        &mut self,
+        def: ValuesDefinition<'a>,
+        span: Span,
+        defs: &mut Vec<PendingDef<'a>>,
+    ) {
+        if let Some(name) = def.single() {
+            defs.push(PendingDef {
+                name: name.clone(),
+                body: DefBody::Value(def.value),
+                span,
+            });
+            return;
+        }
+        let hidden = self.gensym("values");
+        defs.push(PendingDef {
+            name: hidden.clone(),
+            body: DefBody::ValuesList {
+                formals: def.params.clone(),
+                rest: def.rest.clone(),
+                value: def.value,
+            },
+            span,
+        });
+        let count = def.params.len();
+        let pick = |name: String, index: usize, tail: bool| PendingDef {
+            name,
+            body: DefBody::ListPick {
+                list: hidden.clone(),
+                index,
+                tail,
+            },
+            span,
+        };
+        for (index, name) in def.params.into_iter().enumerate() {
+            defs.push(pick(name, index, false));
+        }
+        if let Some(name) = def.rest {
+            defs.push(pick(name, count, true));
         }
     }
 
     /// Lower a parsed definition's value, in the current scope.
     fn lower_pending(&mut self, pending: PendingDef<'_>) -> Result<Ir, CompileError> {
+        let span = pending.span;
         match pending.body {
             DefBody::Value(value) => {
                 let mut value = self.form(value, false)?;
@@ -512,16 +636,52 @@ impl Lowerer {
                 }
                 Ok(value)
             }
-            DefBody::ValueAsList(value) => {
-                let arg = self.form(value, false)?;
-                Ok(Ir::Call {
-                    head: Box::new(Ir::Var("list".to_string(), pending.span)),
-                    args: vec![arg],
-                    span: pending.span,
-                })
-            }
             DefBody::Proc { params, rest, body } => {
-                self.lambda_parts(Some(pending.name), params, rest, body, pending.span)
+                self.lambda_parts(Some(pending.name), params, rest, body, span)
+            }
+            DefBody::ValuesList {
+                formals,
+                rest,
+                value,
+            } => {
+                let init = self.form(value, false)?;
+                let list = match &rest {
+                    None => Ir::Call {
+                        head: Box::new(Ir::Var(alias("list"), span)),
+                        args: formals.iter().map(|f| Ir::Var(f.clone(), span)).collect(),
+                        span,
+                    },
+                    Some(rest) => {
+                        let mut list = Ir::Var(rest.clone(), span);
+                        for f in formals.iter().rev() {
+                            list = Ir::Call {
+                                head: Box::new(Ir::Var(alias("cons"), span)),
+                                args: vec![Ir::Var(f.clone(), span), list],
+                                span,
+                            };
+                        }
+                        list
+                    }
+                };
+                Ok(values_call(init, formals, rest, vec![list], span))
+            }
+            DefBody::ListPick { list, index, tail } => {
+                let mut path = Ir::Var(list, span);
+                for _ in 0..index {
+                    path = Ir::Call {
+                        head: Box::new(Ir::Var(alias("cdr"), span)),
+                        args: vec![path],
+                        span,
+                    };
+                }
+                if !tail {
+                    path = Ir::Call {
+                        head: Box::new(Ir::Var(alias("car"), span)),
+                        args: vec![path],
+                        span,
+                    };
+                }
+                Ok(path)
             }
         }
     }
@@ -599,7 +759,8 @@ impl Lowerer {
                 Ok(true)
             }
             "define-values" => {
-                defs.push(self.parse_define_values(elems, *span)?);
+                let def = self.parse_define_values(elems, *span)?;
+                self.push_values_defs(def, *span, defs);
                 Ok(true)
             }
             "begin" if elems.len() > 1 && elems[1..].iter().all(|s| self.looks_like_define(s)) => {
@@ -937,9 +1098,9 @@ impl Lowerer {
         })
     }
 
-    /// The M4 slice of `let-values`: each formals list must bind exactly one value —
-    /// `((x) init)` binds it directly, `(x init)` binds the one-element list. Formals
-    /// needing any other value count are M7's multiple values.
+    /// The `let-values` family. A binding whose formals are exactly one variable binds the
+    /// init's value directly, as `let` does; any other shape receives the init's values
+    /// through `call-with-values`, whose consumer takes the formals as its parameters.
     fn let_values(&mut self, elems: &[Expr], span: Span, star: bool) -> Result<Ir, CompileError> {
         let form: &'static str = if star { "let*-values" } else { "let-values" };
         let [_, Expr::List(binding_forms, _), body @ ..] = elems else {
@@ -956,33 +1117,98 @@ impl Lowerer {
                 span: ss(span),
             });
         }
+        let bindings = binding_forms
+            .iter()
+            .map(|f| values_binding(f, form))
+            .collect::<Result<Vec<_>, _>>()?;
         if star {
-            return self.let_values_chain(binding_forms, body, span, form);
+            return self.let_values_chain(&bindings, body, span);
         }
-        // Plain let-values: every init sees only the outer scope.
-        let mut bindings = Vec::with_capacity(binding_forms.len());
-        for f in binding_forms {
-            bindings.push(self.one_value_binding(f, form)?);
+        let mut seen: Vec<&String> = Vec::new();
+        for b in &bindings {
+            for name in b.params.iter().chain(&b.rest) {
+                if seen.contains(&name) {
+                    return Err(CompileError::BadSyntax {
+                        form,
+                        detail: format!("duplicate binding `{name}`"),
+                        span: ss(b.span),
+                    });
+                }
+                seen.push(name);
+            }
         }
-        let names = bindings.iter().map(|(n, _)| n.clone()).collect();
-        let body = self.with_scope(names, |me| me.body_ir(body, span))?;
-        Ok(Ir::Let {
-            bindings,
+        self.let_values_parallel(&bindings, body, span)
+    }
+
+    /// Plain `let-values`: every init sees only the outer scope. Single-variable bindings
+    /// alone are a plain `let`. Otherwise each binding delivers into temporaries — which no
+    /// user name can reach — and one innermost `let` binds the user's names to them, so no
+    /// name is bound until every init has run.
+    fn let_values_parallel(
+        &mut self,
+        bindings: &[ValuesBinding<'_>],
+        body: &[Expr],
+        span: Span,
+    ) -> Result<Ir, CompileError> {
+        if let Some(names) = bindings
+            .iter()
+            .map(ValuesBinding::single)
+            .collect::<Option<Vec<_>>>()
+        {
+            let mut lowered = Vec::with_capacity(bindings.len());
+            for (name, b) in names.into_iter().zip(bindings) {
+                lowered.push((name.clone(), self.form(b.init, false)?));
+            }
+            let scope = lowered.iter().map(|(n, _)| n.clone()).collect();
+            let body = self.with_scope(scope, |me| me.body_ir(body, span))?;
+            return Ok(Ir::Let {
+                bindings: lowered,
+                body,
+                span,
+            });
+        }
+        let mut stages = Vec::with_capacity(bindings.len());
+        let mut renames = Vec::new();
+        for b in bindings {
+            let init = self.form(b.init, false)?;
+            let params: Vec<String> = b.params.iter().map(|_| self.gensym("value")).collect();
+            let rest = b.rest.as_ref().map(|_| self.gensym("value"));
+            let temps = params.iter().chain(&rest).cloned();
+            renames.extend(b.names().into_iter().zip(temps));
+            stages.push((init, params, rest, b.span));
+        }
+        let scope = renames.iter().map(|(name, _)| name.clone()).collect();
+        let body = self.with_scope(scope, |me| me.body_ir(body, span))?;
+        let mut ir = Ir::Let {
+            bindings: renames
+                .into_iter()
+                .map(|(name, temp)| (name, Ir::Var(temp, span)))
+                .collect(),
             body,
             span,
-        })
+        };
+        for (init, params, rest, stage_span) in stages.into_iter().rev() {
+            ir = match (params.as_slice(), &rest) {
+                ([temp], None) => Ir::Let {
+                    bindings: vec![(temp.clone(), init)],
+                    body: vec![ir],
+                    span: stage_span,
+                },
+                _ => values_call(init, params, rest, vec![ir], stage_span),
+            };
+        }
+        Ok(ir)
     }
 
     /// `let*-values` nesting: each binding's init is lowered with the previous names in
     /// scope, exactly like `let*`.
     fn let_values_chain(
         &mut self,
-        binding_forms: &[Expr],
+        bindings: &[ValuesBinding<'_>],
         body: &[Expr],
         span: Span,
-        form: &'static str,
     ) -> Result<Ir, CompileError> {
-        let Some((first, rest)) = binding_forms.split_first() else {
+        let Some((first, rest)) = bindings.split_first() else {
             let body = self.body_ir(body, span)?;
             return Ok(Ir::Let {
                 bindings: Vec::new(),
@@ -990,64 +1216,22 @@ impl Lowerer {
                 span,
             });
         };
-        let (name, init) = self.one_value_binding(first, form)?;
-        let inner = self.with_scope(vec![name.clone()], |me| {
-            me.let_values_chain(rest, body, span, form)
-        })?;
-        Ok(Ir::Let {
-            bindings: vec![(name, init)],
-            body: vec![inner],
-            span,
-        })
-    }
-
-    /// One `(formals init)` binding of the let-values family, in the single-value slice.
-    fn one_value_binding(
-        &mut self,
-        binding: &Expr,
-        form: &'static str,
-    ) -> Result<(String, Ir), CompileError> {
-        let Expr::List(pair, pspan) = binding else {
-            return Err(CompileError::BadSyntax {
-                form,
-                detail: "each binding must be (formals init)".to_string(),
-                span: ss(binding.span()),
-            });
-        };
-        let [formals, init] = pair.as_slice() else {
-            return Err(CompileError::BadSyntax {
-                form,
-                detail: "each binding must be (formals init)".to_string(),
-                span: ss(*pspan),
-            });
-        };
-        match formals {
-            Expr::List(names, _) => match names.as_slice() {
-                [Expr::Symbol(name, _)] => Ok((name.clone(), self.form(init, false)?)),
-                _ => Err(CompileError::Unsupported {
-                    form: format!("{form} formals binding other than one value"),
-                    milestone: "M7",
-                    span: ss(*pspan),
-                }),
+        let init = self.form(first.init, false)?;
+        let inner = self.with_scope(first.names(), |me| me.let_values_chain(rest, body, span))?;
+        Ok(match first.single() {
+            Some(name) => Ir::Let {
+                bindings: vec![(name.clone(), init)],
+                body: vec![inner],
+                span,
             },
-            // A lone rest formal receives the list of all (here: the one) values.
-            Expr::Symbol(name, _) => {
-                let arg = self.form(init, false)?;
-                Ok((
-                    name.clone(),
-                    Ir::Call {
-                        head: Box::new(Ir::Var("list".to_string(), *pspan)),
-                        args: vec![arg],
-                        span: *pspan,
-                    },
-                ))
-            }
-            _ => Err(CompileError::Unsupported {
-                form: format!("{form} formals binding other than one value"),
-                milestone: "M7",
-                span: ss(*pspan),
-            }),
-        }
+            None => values_call(
+                init,
+                first.params.clone(),
+                first.rest.clone(),
+                vec![inner],
+                first.span,
+            ),
+        })
     }
 
     // ------------------------------------------------------------ conditionals
@@ -1624,4 +1808,103 @@ fn symbol_names(
             }),
         })
         .collect()
+}
+
+/// A `let-values` or `define-values` formals list as its fixed variables and optional
+/// rest variable: `(a b)`, `(a . r)` or a bare `r`.
+fn values_formals(
+    formals: &Expr,
+    form: &'static str,
+) -> Result<(Vec<String>, Option<String>), CompileError> {
+    let (params, rest) = match formals {
+        Expr::List(names, span) => (symbol_names(names, form, *span)?, None),
+        Expr::DottedList(names, tail, span) => {
+            let Expr::Symbol(rest, _) = tail.as_ref() else {
+                return Err(CompileError::BadSyntax {
+                    form,
+                    detail: "the rest formal must be a symbol".to_string(),
+                    span: ss(*span),
+                });
+            };
+            (symbol_names(names, form, *span)?, Some(rest.clone()))
+        }
+        Expr::Symbol(rest, _) => (Vec::new(), Some(rest.clone())),
+        other => {
+            return Err(CompileError::BadSyntax {
+                form,
+                detail: format!("formals must be a list or a symbol, got `{other}`"),
+                span: ss(other.span()),
+            });
+        }
+    };
+    let mut seen: Vec<&String> = Vec::new();
+    for name in params.iter().chain(&rest) {
+        if seen.contains(&name) {
+            return Err(CompileError::BadSyntax {
+                form,
+                detail: format!("duplicate formal `{name}`"),
+                span: ss(formals.span()),
+            });
+        }
+        seen.push(name);
+    }
+    Ok((params, rest))
+}
+
+/// One `(formals init)` binding of the let-values family.
+fn values_binding<'a>(
+    binding: &'a Expr,
+    form: &'static str,
+) -> Result<ValuesBinding<'a>, CompileError> {
+    let Expr::List(pair, span) = binding else {
+        return Err(CompileError::BadSyntax {
+            form,
+            detail: "each binding must be (formals init)".to_string(),
+            span: ss(binding.span()),
+        });
+    };
+    let [formals, init] = pair.as_slice() else {
+        return Err(CompileError::BadSyntax {
+            form,
+            detail: "each binding must be (formals init)".to_string(),
+            span: ss(*span),
+        });
+    };
+    let (params, rest) = values_formals(formals, form)?;
+    Ok(ValuesBinding {
+        params,
+        rest,
+        init,
+        span: *span,
+    })
+}
+
+/// `(call-with-values (lambda () init) (lambda (params... . rest) body...))`. The head is
+/// the reserved alias, so a user redefinition of `call-with-values` cannot reach it.
+fn values_call(
+    init: Ir,
+    params: Vec<String>,
+    rest: Option<String>,
+    body: Vec<Ir>,
+    span: Span,
+) -> Ir {
+    let producer = Ir::Lambda(IrLambda {
+        name: None,
+        params: Vec::new(),
+        rest: None,
+        body: vec![init],
+        span,
+    });
+    let consumer = Ir::Lambda(IrLambda {
+        name: None,
+        params,
+        rest,
+        body,
+        span,
+    });
+    Ir::Call {
+        head: Box::new(Ir::Var(alias("call-with-values"), span)),
+        args: vec![producer, consumer],
+        span,
+    }
 }

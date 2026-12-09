@@ -75,6 +75,10 @@ const SNIPPETS: &[(&str, &str)] = &[
     ),
     ("div_and_quotient_inline", "(list (/ 6 4) (quotient 7 2))"),
     ("effect_position_call", "(lambda (f) (f 1) (f 2))"),
+    (
+        "let_values_two_formals",
+        "(let-values (((a b) (f))) (+ a b))",
+    ),
 ];
 
 fn compile_text(vm: &mut Vm, src: &str) -> String {

@@ -1,0 +1,19 @@
+---
+source: tests/compile.rs
+expression: "compile_text(&mut vm, src)"
+---
+; proto main: nparams=0 has_rest=false window=4 consts=1 upvals=0 protos=2
+0000  GETGLOBAL   r1, k0                ;  call-with-values
+0001  CLOSURE     r2, p0
+0002  CLOSURE     r3, p1
+0003  TAILCALL    r1, 3                 ; 2 args
+
+; proto main.p0: nparams=0 has_rest=false window=2 consts=1 upvals=0 protos=0
+0000  GETGLOBAL   r1, k0                ; f
+0001  TAILCALL    r1, 1                 ; 0 args
+
+; proto main.p1: nparams=2 has_rest=false window=6 consts=0 upvals=0 protos=0
+0000  MOVE        r3, r0
+0001  MOVE        r4, r1
+0002  ADD         r2, r3, r4
+0003  RETURN1     r2

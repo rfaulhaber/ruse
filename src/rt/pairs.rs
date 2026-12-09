@@ -46,6 +46,54 @@ pub fn set_cdr(heap: &mut Heap, pair: Value, v: Value) -> Result<(), VmError> {
     }
 }
 
+/// `cadr`: the second element of a list of at least two.
+pub fn cadr(heap: &Heap, v: Value) -> Result<Value, VmError> {
+    second_pair(heap, "cadr", v).map(|(car, _)| car)
+}
+
+/// `cddr`: everything after the first two elements of a list of at least two.
+pub fn cddr(heap: &Heap, v: Value) -> Result<Value, VmError> {
+    second_pair(heap, "cddr", v).map(|(_, cdr)| cdr)
+}
+
+/// The components of the pair `v`'s cdr. A failure at either step names `op` and the
+/// whole argument, not the `car`/`cdr` the composition is spelled with.
+fn second_pair(heap: &Heap, op: &'static str, v: Value) -> Result<(Value, Value), VmError> {
+    heap.get::<Pair>(v)
+        .and_then(|first| heap.get::<Pair>(first.cdr))
+        .map(|second| (second.car, second.cdr))
+        .ok_or_else(|| wrong_type(heap, op, "a list of at least two elements", v))
+}
+
+/// `length`: the element count of a proper list.
+pub fn length(heap: &Heap, v: Value) -> Result<usize, VmError> {
+    list_elements(heap, "length", v).map(|elems| elems.len())
+}
+
+/// `reverse`: a fresh list holding the elements of a proper list back to front.
+pub fn reverse(heap: &mut Heap, v: Value) -> Result<Value, VmError> {
+    let elems = list_elements(heap, "reverse", v)?;
+    let mut acc = Value::NIL;
+    for e in elems {
+        acc = heap.cons(e, acc);
+    }
+    Ok(acc)
+}
+
+/// `assq`: the first entry of the association list `alist` whose car is `eq?` to `key`,
+/// or `#f`.
+pub fn assq(heap: &Heap, key: Value, alist: Value) -> Result<Value, VmError> {
+    for entry in list_elements(heap, "assq", alist)? {
+        let Some(pair) = heap.get::<Pair>(entry) else {
+            return Err(wrong_type(heap, "assq", "a pair", entry));
+        };
+        if pair.car == key {
+            return Ok(entry);
+        }
+    }
+    Ok(Value::FALSE)
+}
+
 /// A fresh proper list of `items`.
 ///
 /// Consed back to front, so the intermediate list is complete at every step — no
@@ -138,6 +186,43 @@ mod tests {
         }
         assert!(l.is_null());
         assert_eq!(list(&mut heap, &[]), Value::NIL);
+    }
+
+    #[test]
+    fn the_list_procedures_answer_over_proper_lists_and_name_themselves_in_refusals() {
+        let mut heap = Heap::new();
+        let items: Vec<Value> = (1..=3).filter_map(Value::fixnum).collect();
+        let l = list(&mut heap, &items);
+        assert_eq!(length(&heap, l).unwrap(), 3);
+        assert_eq!(length(&heap, Value::NIL).unwrap(), 0);
+        assert_eq!(cadr(&heap, l).unwrap(), items[1]);
+        let tail = cddr(&heap, l).unwrap();
+        assert_eq!(car(&heap, tail).unwrap(), items[2]);
+
+        let reversed = reverse(&mut heap, l).unwrap();
+        let back: Vec<Value> = list_elements(&heap, "test", reversed).unwrap();
+        assert_eq!(back, [items[2], items[1], items[0]]);
+        assert_eq!(reverse(&mut heap, Value::NIL).unwrap(), Value::NIL);
+
+        let short = list(&mut heap, &items[..1]);
+        for err in [
+            cadr(&heap, short).unwrap_err(),
+            cddr(&heap, Value::NIL).unwrap_err(),
+        ] {
+            assert!(matches!(
+                err.kind,
+                VmErrorKind::WrongType {
+                    op: "cadr" | "cddr",
+                    ..
+                }
+            ));
+        }
+
+        let entry = heap.cons(items[1], items[2]);
+        let alist = list(&mut heap, &[entry]);
+        assert_eq!(assq(&heap, items[1], alist).unwrap(), entry);
+        assert_eq!(assq(&heap, items[0], alist).unwrap(), Value::FALSE);
+        assert!(assq(&heap, items[0], short).is_err());
     }
 
     #[test]

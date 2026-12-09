@@ -172,3 +172,220 @@ fn an_error_in_a_non_tail_prelude_call_points_at_that_call() {
         "(apply car '(1 2))"
     );
 }
+
+#[test]
+fn list_procedures() {
+    let mut vm = vm();
+    for (src, want) in [
+        ("(length '(1 2 3))", "3"),
+        ("(reverse '(1 2 3))", "(3 2 1)"),
+        ("(cadr '(1 2 3))", "2"),
+        ("(cddr '(1 2 3))", "(3)"),
+        ("(assq 'b '((a 1) (b 2)))", "(b 2)"),
+        ("(assq 'z '((a 1)))", "#f"),
+        ("(map (lambda (x) (* x x)) '(1 2 3))", "(1 4 9)"),
+        ("(map + '(1 2 3) '(10 20 30))", "(11 22 33)"),
+        ("(map + '(1 2) '(10 20 30))", "(11 22)"),
+        ("(map car '())", "()"),
+        (
+            "(let ((acc '())) (for-each (lambda (x y) (set! acc (cons (+ x y) acc))) '(1 2) '(10 20)) acc)",
+            "(22 11)",
+        ),
+        // A callback's values are discarded, however many there are.
+        (
+            "((lambda () (for-each (lambda (x) (values x x)) '(1 2)) 'ok))",
+            "ok",
+        ),
+    ] {
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
+    assert!(matches!(
+        vm_kind(&eval_err(&mut vm, "(length '(1 . 2))")),
+        VmErrorKind::WrongType { op: "length", .. }
+    ));
+}
+
+#[test]
+fn list_procedures_refuse_what_is_not_a_list() {
+    let mut vm = vm();
+    for (src, op) in [
+        ("(reverse 5)", "reverse"),
+        ("(cadr '(1))", "cadr"),
+        ("(cddr '(1 . 2))", "cddr"),
+        ("(assq 'a '(1))", "assq"),
+        ("(assq 'a '((a 1) . 2))", "assq"),
+    ] {
+        let err = eval_err(&mut vm, src);
+        let VmErrorKind::WrongType { op: got, .. } = vm_kind(&err) else {
+            panic!("{src} is not a type error");
+        };
+        assert_eq!(*got, op, "{src}");
+    }
+    eval(&mut vm, "(define cyc (list 1 2 3))");
+    eval(&mut vm, "(set-cdr! (cddr cyc) cyc)");
+    assert!(matches!(
+        vm_kind(&eval_err(&mut vm, "(length cyc)")),
+        VmErrorKind::WrongType { op: "length", .. }
+    ));
+}
+
+#[test]
+fn long_lists_do_not_consume_frames() {
+    let mut vm = vm();
+    eval(
+        &mut vm,
+        "(define (ones n acc) (if (= n 0) acc (ones (- n 1) (cons 1 acc))))",
+    );
+    eval(&mut vm, "(define big (ones 100000 '()))");
+    assert_eq!(show(&mut vm, "(length (map (lambda (x) x) big))"), "100000");
+    assert_eq!(show(&mut vm, "(apply + big)"), "100000");
+    assert_eq!(
+        show(
+            &mut vm,
+            "(let ((n 0)) (for-each (lambda (x) (set! n (+ n x))) big) n)"
+        ),
+        "100000"
+    );
+}
+
+#[test]
+fn a_wrong_call_to_a_prelude_procedure_names_it_and_points_at_the_call() {
+    let mut vm = vm();
+    let RuseError::Vm(e) = eval_err(&mut vm, "(map)") else {
+        panic!("not a VM error")
+    };
+    assert!(matches!(&e.kind, VmErrorKind::WrongArity { name, got: 0, .. } if name == "map"));
+    assert_eq!(e.span.map(|s| (s.offset(), s.len())), Some((0, 5)));
+}
+
+#[test]
+fn map_does_not_reach_a_redefined_apply() {
+    let mut vm = vm();
+    eval(&mut vm, "(define (apply . a) 'hijacked)");
+    assert_eq!(show(&mut vm, "(map + '(1 2) '(10 20))"), "(11 22)");
+}
+
+#[test]
+fn the_let_values_family_binds_every_formals_shape() {
+    let mut vm = vm();
+    for (src, want) in [
+        (
+            "(let-values (((a b) (values 1 2)) ((c) (values 3))) (list a b c))",
+            "(1 2 3)",
+        ),
+        (
+            "(let-values (((a . r) (values 1 2 3))) (list a r))",
+            "(1 (2 3))",
+        ),
+        ("(let-values ((all (values 1 2))) all)", "(1 2)"),
+        ("(let-values () 'ok)", "ok"),
+        (
+            "(let ((a 'a) (b 'b) (x 'x) (y 'y)) (let*-values (((a b) (values x y)) ((x y) (values a b))) (list a b x y)))",
+            "(x y x y)",
+        ),
+        (
+            "(let ((a 'a) (b 'b)) (let-values (((a b) (values b a)) ((c) (values a))) (list a b c)))",
+            "(b a a)",
+        ),
+        (
+            "(let*-values (((root rem) (exact-integer-sqrt 32))) (* root rem))",
+            "35",
+        ),
+        ("(let () (define-values () (values)) 'ok)", "ok"),
+        ("(let () (define-values (x) (values 1)) x)", "1"),
+        ("(let () (define-values x (values 1 2)) (apply + x))", "3"),
+        (
+            "(let () (define-values (x y . z) (values 1 2 3 4)) (+ x y (car z) (cadr z)))",
+            "10",
+        ),
+    ] {
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
+    eval(&mut vm, "(define-values (p q . r) (values 1 2 3))");
+    assert_eq!(show(&mut vm, "(list p q r)"), "(1 2 (3))");
+    assert!(matches!(
+        vm_kind(&eval_err(&mut vm, "(let-values (((a b) (values 1))) a)")),
+        VmErrorKind::WrongArity { got: 1, .. }
+    ));
+}
+
+#[test]
+fn the_let_values_family_is_proof_against_user_redefinitions() {
+    let mut vm = vm();
+    for name in ["call-with-values", "list", "cons", "car", "cdr"] {
+        eval(&mut vm, &format!("(define ({name} . a) 'hijacked)"));
+    }
+    for (src, want) in [
+        ("(let-values (((a b) (values 1 2))) (+ a b))", "3"),
+        (
+            "(let*-values (((a . r) (values 1 2 3))) (+ a (apply + r)))",
+            "6",
+        ),
+        (
+            "(let () (define-values (x y . z) (values 1 2 3 4)) (apply + x y z))",
+            "10",
+        ),
+    ] {
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
+    eval(&mut vm, "(define-values (p q) (values 5 6))");
+    assert_eq!(show(&mut vm, "(+ p q)"), "11");
+}
+
+#[test]
+fn define_values_binds_globals_and_internal_inits_may_close_over_later_definitions() {
+    let mut vm = vm();
+    eval(&mut vm, "(define-values (u v) (values 1 2))");
+    eval(&mut vm, "(define-values (u v) (values v u))");
+    assert_eq!(show(&mut vm, "(list u v)"), "(2 1)");
+    eval(&mut vm, "(define-values all (values 7 8 9))");
+    assert_eq!(show(&mut vm, "all"), "(7 8 9)");
+    assert_eq!(
+        show(
+            &mut vm,
+            "(let () (define-values (f g) (values (lambda () later) (lambda () 2))) (define later 5) (+ (f) (g)))"
+        ),
+        "7"
+    );
+}
+
+#[test]
+fn malformed_values_formals_are_refused_at_compile_time() {
+    let mut vm = vm();
+    for src in [
+        "(let-values (((a a) (values 1 2))) a)",
+        "(let-values (((a) 1) ((a) 2)) a)",
+        "(let*-values (((a . a) (values 1 2))) a)",
+        "(let-values ((1 (values 1))) 1)",
+        "(let-values (((a . 1) (values 1))) a)",
+        "(define-values (a a) (values 1 2))",
+        "(define-values 1 (values 1))",
+        "(let () (define-values (a b) (values 1 2)) (define a 3) a)",
+    ] {
+        assert!(
+            matches!(
+                eval_err(&mut vm, src),
+                RuseError::Compile(ruse::CompileError::BadSyntax { .. })
+            ),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn let_values_inits_do_not_see_the_names_being_bound() {
+    let mut vm = vm();
+    eval(&mut vm, "(define a 'outer)");
+    assert_eq!(
+        show(
+            &mut vm,
+            "(let-values (((a b) (values 1 2)) ((c d) (values a 4))) (list a b c d))"
+        ),
+        "(1 2 outer 4)"
+    );
+    // A bound name hides a special form of the same spelling, as it does under `let`.
+    assert_eq!(
+        show(&mut vm, "(let*-values (((if x) (values list 1))) (if x 2))"),
+        "(1 2)"
+    );
+}
