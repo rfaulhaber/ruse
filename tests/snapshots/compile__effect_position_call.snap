@@ -1,0 +1,15 @@
+---
+source: tests/compile.rs
+expression: "compile_text(&mut vm, src)"
+---
+; proto main: nparams=0 has_rest=false window=1 consts=0 upvals=0 protos=1
+0000  CLOSURE     r0, p0
+0001  RETURN1     r0
+
+; proto main.p0: nparams=1 has_rest=false window=5 consts=0 upvals=0 protos=0
+0000  MOVE        r3, r0
+0001  LOADI       r4, 1
+0002  CALL        r3, 2, 1              ; 1 arg, 0 results
+0003  MOVE        r2, r0
+0004  LOADI       r3, 2
+0005  TAILCALL    r2, 2                 ; 1 arg

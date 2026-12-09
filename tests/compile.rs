@@ -74,6 +74,7 @@ const SNIPPETS: &[(&str, &str)] = &[
         "(list 1/3 1+2i 1e21 #x-10)",
     ),
     ("div_and_quotient_inline", "(list (/ 6 4) (quotient 7 2))"),
+    ("effect_position_call", "(lambda (f) (f 1) (f 2))"),
 ];
 
 fn compile_text(vm: &mut Vm, src: &str) -> String {

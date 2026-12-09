@@ -1,4 +1,4 @@
-//! The emitter: destination-register + tail-flag descent over the Core IR, with a
+//! The emitter: destination-register + [`Mode`] descent over the Core IR, with a
 //! Lua-5-style `Func` register allocator (decision C).
 //!
 //! Every expression is compiled *into* a destination register its context chose;
@@ -8,9 +8,11 @@
 //! `(+ a b c)` keeps intermediates in a temporary accumulator and only its final
 //! instruction writes the destination.
 //!
-//! Tail position is threaded as a flag: a call in tail position becomes `TAILCALL`, and
-//! [`Compiler::tail_value`] closes every other tail expression with `RETURN1`, so the
-//! verifier's you-may-not-fall-off-the-end rule holds by construction.
+//! What the context does with a value is threaded as a [`Mode`]: a call in tail position
+//! becomes `TAILCALL`, a call whose value is thrown away asks `CALL` to discard however
+//! many values come back, and [`Compiler::tail_value`] closes every other tail expression
+//! with `RETURN1`, so the verifier's you-may-not-fall-off-the-end rule holds by
+//! construction.
 //!
 //! Primitive calls compile three ways, best first, all gated on the name being neither
 //! lexically bound nor redefined ([`Globals::is_pristine_builtin`]): a dedicated opcode
@@ -50,7 +52,7 @@ pub(crate) fn compile_expr(
         funcs: vec![Func::default()],
     };
     let dst = c.alloc(expr.span())?;
-    let terminated = c.tail_value(&ir, dst, true)?;
+    let terminated = c.tail_value(&ir, dst, Mode::Tail)?;
     if !terminated {
         // tail_value always terminates in tail mode; belt and braces for the verifier.
         c.emit(Insn::iabc(Op::Return1, dst, 0, 0), expr.span());
@@ -61,6 +63,17 @@ pub(crate) fn compile_expr(
         });
     };
     Ok(Rc::new(f.into_proto()))
+}
+
+/// What the context does with an expression's value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// One value is wanted in `dst`.
+    Value,
+    /// The value is discarded; `dst` is scratch.
+    Effect,
+    /// The value is the function's result; the code must terminate.
+    Tail,
 }
 
 /// One named binding in a scope. `initialized` is false only inside a `letrec*` init
@@ -427,9 +440,10 @@ impl Compiler<'_> {
 
     // ------------------------------------------------------------ expressions
 
-    /// Compile `ir`, leaving its value in `dst`. Returns whether the emitted code
-    /// terminated the function (only possible when `tail` is true).
-    fn expr(&mut self, ir: &Ir, dst: u8, tail: bool) -> Result<bool, CompileError> {
+    /// Compile `ir` for `mode`, leaving its value in `dst` unless the mode discards it.
+    /// Returns whether the emitted code terminated the function (only possible in
+    /// [`Mode::Tail`]).
+    fn expr(&mut self, ir: &Ir, dst: u8, mode: Mode) -> Result<bool, CompileError> {
         match ir {
             Ir::Datum(e) => {
                 let v = self.datum_value(e)?;
@@ -453,7 +467,7 @@ impl Compiler<'_> {
             Ir::Set { name, value, span } => {
                 match self.resolve(name, *span)? {
                     Resolved::Local(r) => {
-                        self.expr(value, r, false)?;
+                        self.expr(value, r, Mode::Value)?;
                         // Destinations are allocated below locals, so dst == r cannot
                         // happen; the guard keeps a future refactor from clobbering the
                         // freshly set variable with the unspecified result.
@@ -464,7 +478,7 @@ impl Compiler<'_> {
                     Resolved::Upval(u) => {
                         let m = self.mark();
                         let tv = self.alloc(*span)?;
-                        self.expr(value, tv, false)?;
+                        self.expr(value, tv, Mode::Value)?;
                         self.emit(Insn::iabc(Op::SetUpval, tv, u, 0), *span);
                         self.free_to(m);
                         self.emit_load_value(Value::UNSPECIFIED, dst, *span)?;
@@ -472,7 +486,7 @@ impl Compiler<'_> {
                     Resolved::Global => {
                         let m = self.mark();
                         let tv = self.alloc(*span)?;
-                        self.expr(value, tv, false)?;
+                        self.expr(value, tv, Mode::Value)?;
                         // R7RS set! on an unbound variable is an error, and SETGLOBAL
                         // define-creates its slot — so probe with GETGLOBAL first, whose
                         // unbound check is exactly the one we need.
@@ -488,13 +502,13 @@ impl Compiler<'_> {
             Ir::Define { name, value, span } => {
                 let m = self.mark();
                 let tv = self.alloc(*span)?;
-                self.expr(value, tv, false)?;
+                self.expr(value, tv, Mode::Value)?;
                 self.emit_set_global(name, tv, *span)?;
                 self.free_to(m);
                 self.emit_load_value(Value::UNSPECIFIED, dst, *span)?;
                 Ok(false)
             }
-            Ir::Begin { body, span } => self.body(body, dst, tail, *span),
+            Ir::Begin { body, span } => self.body(body, dst, mode, *span),
             Ir::Let {
                 bindings,
                 body,
@@ -504,11 +518,11 @@ impl Compiler<'_> {
                 let mut names = Vec::with_capacity(bindings.len());
                 for (name, init) in bindings {
                     let r = self.alloc(*span)?;
-                    self.expr(init, r, false)?;
+                    self.expr(init, r, Mode::Value)?;
                     names.push((name.clone(), r));
                 }
                 self.func().scopes.push(Scope::new(m, names));
-                let terminated = self.body(body, dst, tail, *span);
+                let terminated = self.body(body, dst, mode, *span);
                 self.exit_scope(&terminated, *span);
                 self.free_to(m);
                 terminated
@@ -517,7 +531,7 @@ impl Compiler<'_> {
                 bindings,
                 body,
                 span,
-            } => self.letrec(bindings, body, dst, tail, *span),
+            } => self.letrec(bindings, body, dst, mode, *span),
             Ir::Lambda(l) => {
                 let index = self.lambda(l)?;
                 self.emit(Insn::iabx(Op::Closure, dst, index), l.span);
@@ -528,13 +542,13 @@ impl Compiler<'_> {
                 then,
                 els,
                 span,
-            } => self.if_form(cond, then, els.as_deref(), dst, tail, *span),
-            Ir::Call { head, args, span } => self.call(head, args, dst, tail, *span),
+            } => self.if_form(cond, then, els.as_deref(), dst, mode, *span),
+            Ir::Call { head, args, span } => self.call(head, args, dst, mode, *span),
         }
     }
 
-    /// A body: every form but the last for effect, the last into `dst`/`tail`.
-    fn body(&mut self, body: &[Ir], dst: u8, tail: bool, span: Span) -> Result<bool, CompileError> {
+    /// A body: every form but the last for effect, the last into `dst` in `mode`.
+    fn body(&mut self, body: &[Ir], dst: u8, mode: Mode, span: Span) -> Result<bool, CompileError> {
         let Some((last, init)) = body.split_last() else {
             self.emit_load_value(Value::UNSPECIFIED, dst, span)?;
             return Ok(false);
@@ -542,15 +556,15 @@ impl Compiler<'_> {
         for stmt in init {
             let m = self.mark();
             let scratch = self.alloc(stmt.span())?;
-            self.expr(stmt, scratch, false)?;
+            self.expr(stmt, scratch, Mode::Effect)?;
             self.free_to(m);
         }
-        self.tail_value(last, dst, tail)
+        self.tail_value(last, dst, mode)
     }
 
     /// Compile a value position that, in tail mode, must terminate the function.
-    fn tail_value(&mut self, ir: &Ir, dst: u8, tail: bool) -> Result<bool, CompileError> {
-        if tail {
+    fn tail_value(&mut self, ir: &Ir, dst: u8, mode: Mode) -> Result<bool, CompileError> {
+        if mode == Mode::Tail {
             // A local in tail position returns directly — no MOVE into dst.
             if let Ir::Var(name, span) = ir
                 && let Some(r) = self.peek_local(name)
@@ -558,13 +572,13 @@ impl Compiler<'_> {
                 self.emit(Insn::iabc(Op::Return1, r, 0, 0), *span);
                 return Ok(true);
             }
-            let terminated = self.expr(ir, dst, true)?;
+            let terminated = self.expr(ir, dst, Mode::Tail)?;
             if !terminated {
                 self.emit(Insn::iabc(Op::Return1, dst, 0, 0), ir.span());
             }
             return Ok(true);
         }
-        self.expr(ir, dst, false)
+        self.expr(ir, dst, mode)
     }
 
     // ------------------------------------------------------------ scopes and letrec
@@ -594,7 +608,7 @@ impl Compiler<'_> {
         bindings: &[(String, Ir)],
         body: &[Ir],
         dst: u8,
-        tail: bool,
+        mode: Mode,
         span: Span,
     ) -> Result<bool, CompileError> {
         let m = self.mark();
@@ -619,7 +633,7 @@ impl Compiler<'_> {
         };
         self.func().scopes.push(scope);
         for (i, (_, init)) in bindings.iter().enumerate() {
-            let compiled = self.expr(init, regs[i], false);
+            let compiled = self.expr(init, regs[i], Mode::Value);
             if let Err(e) = compiled {
                 self.func().scopes.pop();
                 return Err(e);
@@ -630,7 +644,7 @@ impl Compiler<'_> {
                 b.initialized = true;
             }
         }
-        let terminated = self.body(body, dst, tail, span);
+        let terminated = self.body(body, dst, mode, span);
         self.exit_scope(&terminated, span);
         self.free_to(m);
         terminated
@@ -644,15 +658,16 @@ impl Compiler<'_> {
         then: &Ir,
         els: Option<&Ir>,
         dst: u8,
-        tail: bool,
+        mode: Mode,
         span: Span,
     ) -> Result<bool, CompileError> {
+        let tail = mode == Mode::Tail;
         // Fall through into the then-branch when the condition holds; the JMP to the
         // else-branch runs only when it does not (skip-family, k=0: "skip if cond").
         self.branch_when_false(cond)?;
         let jmp_else = self.emit_jump_placeholder(cond.span());
 
-        self.tail_value(then, dst, tail)?;
+        self.tail_value(then, dst, mode)?;
         let jmp_end = if tail {
             None
         } else {
@@ -662,7 +677,7 @@ impl Compiler<'_> {
         self.patch_jump(jmp_else, span)?;
         match els {
             Some(els) => {
-                self.tail_value(els, dst, tail)?;
+                self.tail_value(els, dst, mode)?;
             }
             None => {
                 self.emit_load_value(Value::UNSPECIFIED, dst, span)?;
@@ -688,7 +703,7 @@ impl Compiler<'_> {
             self.emit(Insn::iabc(op, rx, ry, 0), cond.span());
         } else {
             let t = self.alloc(cond.span())?;
-            self.expr(cond, t, false)?;
+            self.expr(cond, t, Mode::Value)?;
             self.emit(Insn::iabc(Op::Test, t, 0, 0), cond.span());
         }
         self.free_to(m);
@@ -736,7 +751,7 @@ impl Compiler<'_> {
             return Ok(r);
         }
         let r = self.alloc(ir.span())?;
-        self.expr(ir, r, false)?;
+        self.expr(ir, r, Mode::Value)?;
         Ok(r)
     }
 
@@ -801,7 +816,7 @@ impl Compiler<'_> {
         });
 
         let dst = self.alloc(l.span)?;
-        self.body(&l.body, dst, true, l.span)?;
+        self.body(&l.body, dst, Mode::Tail, l.span)?;
 
         let Some(f) = self.funcs.pop() else {
             return Err(CompileError::Internal {
@@ -828,7 +843,7 @@ impl Compiler<'_> {
         head: &Ir,
         args: &[Ir],
         dst: u8,
-        tail: bool,
+        mode: Mode,
         span: Span,
     ) -> Result<bool, CompileError> {
         if args.len() > 254 {
@@ -844,7 +859,7 @@ impl Compiler<'_> {
                 if let Some(done) = self.inline_op(&name, args, dst, span)? {
                     return Ok(done);
                 }
-                if let Some(done) = self.emit_primcall(&name, args, dst, tail, span)? {
+                if let Some(done) = self.emit_primcall(&name, args, dst, mode, span)? {
                     return Ok(done);
                 }
             }
@@ -853,20 +868,26 @@ impl Compiler<'_> {
         // The honest general case: callee and arguments in a contiguous block.
         let m = self.mark();
         let rf = self.alloc(span)?;
-        self.expr(head, rf, false)?;
+        self.expr(head, rf, Mode::Value)?;
         for arg in args {
             let r = self.alloc(arg.span())?;
-            self.expr(arg, r, false)?;
+            self.expr(arg, r, Mode::Value)?;
         }
         let b = args.len() as u8 + 1;
-        if tail {
-            self.emit(Insn::iabc(Op::TailCall, rf, b, 0), span);
-            self.free_to(m);
-            return Ok(true);
-        }
-        self.emit(Insn::iabc(Op::Call, rf, b, 2), span);
-        if dst != rf {
-            self.emit(Insn::iabc(Op::Move, dst, rf, 0), span);
+        match mode {
+            Mode::Tail => {
+                self.emit(Insn::iabc(Op::TailCall, rf, b, 0), span);
+                self.free_to(m);
+                return Ok(true);
+            }
+            // `C = 1` discards however many values the callee returns.
+            Mode::Effect => self.emit(Insn::iabc(Op::Call, rf, b, 1), span),
+            Mode::Value => {
+                self.emit(Insn::iabc(Op::Call, rf, b, 2), span);
+                if dst != rf {
+                    self.emit(Insn::iabc(Op::Move, dst, rf, 0), span);
+                }
+            }
         }
         self.free_to(m);
         Ok(false)
@@ -875,7 +896,7 @@ impl Compiler<'_> {
     /// Opcode-backed primitives. Returns `None` when the shape doesn't fit (wrong arity
     /// for the opcode), letting the caller fall back to `PRIMCALL` or a real call.
     /// Inline results are plain values, never terminators — the tail machinery wraps
-    /// them in `RETURN1` when needed — so this takes no tail flag.
+    /// them in `RETURN1` when needed — so this takes no mode.
     fn inline_op(
         &mut self,
         name: &str,
@@ -1011,7 +1032,7 @@ impl Compiler<'_> {
         name: &str,
         args: &[Ir],
         dst: u8,
-        tail: bool,
+        mode: Mode,
         span: Span,
     ) -> Result<Option<bool>, CompileError> {
         let Some((index, def)) = self.prims.lookup(name) else {
@@ -1034,10 +1055,10 @@ impl Compiler<'_> {
         let ra = self.alloc(span)?;
         for arg in args {
             let r = self.alloc(arg.span())?;
-            self.expr(arg, r, false)?;
+            self.expr(arg, r, Mode::Value)?;
         }
         self.emit(Insn::iabc(Op::PrimCall, ra, n as u8 + 1, index), span);
-        if tail {
+        if mode == Mode::Tail {
             self.emit(Insn::iabc(Op::Return1, ra, 0, 0), span);
             self.free_to(m);
             return Ok(Some(true));
