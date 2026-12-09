@@ -57,6 +57,10 @@ pub struct Proto {
     pub nparams: u8,
     /// Whether extra arguments are collected into a list in register `nparams` at entry.
     pub has_rest: bool,
+    /// Whether the procedure never returns to its caller (it raises or installs a
+    /// continuation), so a call into it discards the caller's frames instead of stacking
+    /// a new one. Only prelude code can declare it.
+    pub never_returns: bool,
     /// Registers this function's frame needs, at most [`Proto::MAX_WINDOW`].
     pub max_window: u8,
     /// Source span of each instruction, parallel to `code`; empty when debug info is

@@ -139,6 +139,7 @@ struct Func {
     name: Option<String>,
     nparams: u8,
     has_rest: bool,
+    never_returns: bool,
     code: Vec<Insn>,
     spans: Vec<Span>,
     consts: Vec<Value>,
@@ -168,6 +169,7 @@ impl Func {
             protos: self.protos,
             nparams: self.nparams,
             has_rest: self.has_rest,
+            never_returns: self.never_returns,
             // A function that allocated nothing still owns r0 for its result.
             max_window: self.max_window.max(1),
             spans: if prelude { Vec::new() } else { self.spans },
@@ -951,6 +953,7 @@ impl Compiler<'_> {
             name: l.name.clone(),
             nparams: l.params.len() as u8,
             has_rest: l.rest.is_some(),
+            never_returns: l.never_returns,
             scopes: vec![scope],
             freereg: nregs,
             max_window: nregs,

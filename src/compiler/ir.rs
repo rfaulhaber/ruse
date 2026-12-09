@@ -103,6 +103,11 @@ const INTRINSICS: &[(&str, Intrinsic, usize)] = &[
     ("%apply", Intrinsic::Apply, 2),
 ];
 
+/// The prelude-only declaration that opens the body of a procedure that never returns to
+/// its caller. It is not an [`Intrinsic`]: it emits nothing, and sets
+/// [`Proto::never_returns`](crate::bytecode::Proto::never_returns) instead.
+const NEVER_RETURNS: &str = "%never-returns";
+
 /// One binding of a [`Ir::Let`] or [`Ir::LetRec`].
 pub(crate) struct IrBinding {
     pub(crate) name: String,
@@ -133,6 +138,8 @@ pub(crate) struct IrLambda {
     /// Lowering leaves these false; [`boxing::mark_boxed`](super::boxing::mark_boxed)
     /// decides.
     pub(crate) boxed_params: Vec<bool>,
+    /// Whether the body opened with the prelude-only `(%never-returns)` declaration.
+    pub(crate) never_returns: bool,
     pub(crate) body: Vec<Ir>,
     pub(crate) span: Span,
 }
@@ -151,6 +158,7 @@ impl IrLambda {
             params,
             rest,
             boxed_params,
+            never_returns: false,
             body,
             span,
         }
@@ -903,9 +911,20 @@ impl Lowerer {
                 });
             }
         }
+        // The declaration is consumed here rather than lowered: it is metadata about the
+        // procedure, not code in its body.
+        let never_returns = self.prelude
+            && matches!(
+                body.first(),
+                Some(Expr::List(form, _))
+                    if matches!(form.as_slice(), [Expr::Symbol(head, _)] if head == NEVER_RETURNS)
+            );
+        let body = if never_returns { &body[1..] } else { body };
         self.with_scope(all, |me| {
             let body = me.body_ir(body, span)?;
-            Ok(Ir::Lambda(IrLambda::new(name, params, rest, body, span)))
+            let mut lambda = IrLambda::new(name, params, rest, body, span);
+            lambda.never_returns = never_returns;
+            Ok(Ir::Lambda(lambda))
         })
     }
 

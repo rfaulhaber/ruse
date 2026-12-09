@@ -86,8 +86,13 @@ fn one_proto(heap: &Heap, proto: &Proto, label: &str, out: &mut String) {
         Some(name) if name != label => format!(" ({name})"),
         _ => String::new(),
     };
+    let never_returns = if proto.never_returns {
+        " never_returns"
+    } else {
+        ""
+    };
     out.push_str(&format!(
-        "; proto {label}{name}: nparams={} has_rest={} window={} consts={} upvals={} protos={}\n",
+        "; proto {label}{name}: nparams={} has_rest={}{never_returns} window={} consts={} upvals={} protos={}\n",
         proto.nparams,
         proto.has_rest,
         proto.max_window,

@@ -836,13 +836,18 @@ impl Vm {
 
         match self.callee_kind(callee) {
             Callee::Closure(proto) => {
+                self.check_scheme_arity(&proto, nargs)?;
+                // The callee enters as the bottom frame, so it costs the limit nothing.
+                if proto.never_returns {
+                    let args = self.arg_block(base + a + 1, nargs)?;
+                    return self.enter_discarding(callee, proto, &args);
+                }
                 if self.state.frames.len() >= self.frame_limit {
                     return VmErrorKind::StackOverflow {
                         limit: self.frame_limit,
                     }
                     .err();
                 }
-                self.check_scheme_arity(&proto, nargs)?;
                 let new_base = base + a + 1;
                 self.enter_window(&proto, new_base, nargs);
                 self.state.frames.push(Frame {
@@ -880,6 +885,10 @@ impl Vm {
         match self.callee_kind(callee) {
             Callee::Closure(proto) => {
                 self.check_scheme_arity(&proto, nargs)?;
+                if proto.never_returns {
+                    let args = self.arg_block(base + a + 1, nargs)?;
+                    return self.enter_discarding(callee, proto, &args);
+                }
                 // The reused frame is about to stop saying which call it serves, so the
                 // answer is taken first.
                 let site = if proto.spans.is_empty() {
@@ -917,6 +926,44 @@ impl Vm {
             }
             .err(),
         }
+    }
+
+    /// Enter `callee`, a procedure that never returns, as the bottom frame: every open cell
+    /// is closed, then the frames, registers and open block are emptied. Nothing is left to
+    /// return into, so keeping the caller's stack would only spend frame budget and keep
+    /// its values reachable. The wind and handler lists live outside the stack and are
+    /// untouched.
+    ///
+    /// `args` is a copy: the register file it came from is emptied here.
+    fn enter_discarding(
+        &mut self,
+        callee: Value,
+        proto: Rc<Proto>,
+        args: &[Value],
+    ) -> Result<Flow, VmError> {
+        // The frames that say which user call this serves are about to go, so the new
+        // bottom frame keeps the answer.
+        let site = self.attribution_span();
+        // Closing from register 0 moves every variable a discarded frame shared with a
+        // closure into its cell before the register goes.
+        self.close_upvals_from(0);
+        self.state.frames.clear();
+        self.state.open_top = None;
+        self.state.regs.clear();
+        self.state.regs.extend_from_slice(args);
+        self.enter_window(&proto, 0, args.len());
+        // Returning from the bottom frame ends the evaluation, so its return descriptor
+        // is never read.
+        self.state.frames.push(Frame {
+            proto,
+            closure: callee,
+            base: 0,
+            pc: 0,
+            ret_base: 0,
+            nresults: 2,
+            site,
+        });
+        Ok(Flow::Continue)
     }
 
     /// Return the `n` registers starting at absolute index `first` from the current frame.
@@ -1031,6 +1078,15 @@ impl Vm {
             message: format!("{mnemonic} has an open-ended operand but no open block precedes it"),
         }
         .err()
+    }
+
+    /// Copy out the `nargs` call arguments starting at absolute register `first`, for a
+    /// callee that replaces the register file they sit in.
+    fn arg_block(&self, first: usize, nargs: usize) -> Result<Vec<Value>, VmError> {
+        match self.state.regs.get(first..first + nargs) {
+            Some(block) => Ok(block.to_vec()),
+            None => internal_res("call arguments outside the register file"),
+        }
     }
 
     fn callee_kind(&self, callee: Value) -> Callee {
@@ -2104,5 +2160,103 @@ mod tests {
                 "{src}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn a_never_returning_procedure_discards_its_callers_stack() {
+        let mut vm = quiet_vm();
+        vm.eval_prelude_str("(define (nr-call f) (%never-returns) (f))")
+            .unwrap();
+        // Nothing is left to return to, so the procedure's value ends the evaluation.
+        assert_eq!(
+            eval(&mut vm, "(+ 1 (nr-call (lambda () 5)))").as_fixnum(),
+            Some(5)
+        );
+        assert_eq!(
+            eval(&mut vm, "(define (g) (nr-call (lambda () 6))) (+ 1 (g))").as_fixnum(),
+            Some(6)
+        );
+        // A closure made in a discarded frame keeps its captured variable.
+        assert_eq!(
+            eval(
+                &mut vm,
+                "(define (h x) (nr-call (lambda () (* x 2)))) (+ 1 (h 21))"
+            )
+            .as_fixnum(),
+            Some(42)
+        );
+        // The callee gets the whole frame budget: 40 frames down, 40 more would pass a
+        // limit of 50.
+        vm.set_frame_limit(50);
+        eval(
+            &mut vm,
+            "(define (deep n) (if (= n 0) 0 (+ 1 (deep (- n 1)))))",
+        );
+        eval(
+            &mut vm,
+            "(define (down n) (if (= n 0) (nr-call (lambda () (deep 40))) (+ 1 (down (- n 1)))))",
+        );
+        assert_eq!(eval(&mut vm, "(down 40)").as_fixnum(), Some(40));
+    }
+
+    #[test]
+    fn a_discard_takes_its_arguments_from_an_open_block() {
+        let mut vm = quiet_vm();
+        vm.eval_prelude_str("(define (nr-rest . xs) (%never-returns) xs)")
+            .unwrap();
+        let v = eval(
+            &mut vm,
+            "(+ 1 (length (call-with-values (lambda () (values 1 2 3)) nr-rest)))",
+        );
+        assert_eq!(written(&vm, v), "(1 2 3)");
+    }
+
+    #[test]
+    fn a_never_returning_procedure_checks_its_arity_before_discarding() {
+        let mut vm = quiet_vm();
+        vm.eval_prelude_str("(define (nr-id x) (%never-returns) x)")
+            .unwrap();
+        let Err(error::RuseError::Vm(e)) = vm.eval_str("(+ 1 (nr-id 1 2))") else {
+            panic!("expected a VM error");
+        };
+        assert!(matches!(e.kind, VmErrorKind::WrongArity { got: 2, .. }));
+    }
+
+    #[test]
+    fn an_error_after_a_discard_keeps_the_callers_span() {
+        let mut vm = quiet_vm();
+        vm.eval_prelude_str("(define (nr-car x) (%never-returns) (car x))")
+            .unwrap();
+        let Err(error::RuseError::Vm(e)) = vm.eval_str("(+ 1 (nr-car 5))") else {
+            panic!("expected a VM error");
+        };
+        assert!(matches!(e.kind, VmErrorKind::WrongType { op: "car", .. }));
+        assert_eq!(e.span.map(|s| (s.offset(), s.len())), Some((5, 10)));
+    }
+
+    #[test]
+    fn the_flag_is_prelude_only_and_shows_in_listings() {
+        let mut vm = quiet_vm();
+        vm.eval_prelude_str("(define (nr-id x) (%never-returns) x)")
+            .unwrap();
+        let Some(closure) = vm.global(&globals::alias("nr-id")) else {
+            panic!("the alias is unbound");
+        };
+        let Some(closure) = vm.heap.get::<Closure>(closure) else {
+            panic!("the alias is not bound to a closure");
+        };
+        let listing = crate::disasm::disassemble(&vm.heap, &closure.proto);
+        assert!(listing.contains("never_returns"), "{listing}");
+
+        let err = vm.eval_str("((lambda () (%never-returns) 1))").unwrap_err();
+        let error::RuseError::Vm(err) = err else {
+            panic!("expected a runtime error, got {err}");
+        };
+        assert_eq!(
+            err.kind,
+            VmErrorKind::UnboundVariable {
+                name: "%never-returns".to_string()
+            }
+        );
     }
 }
