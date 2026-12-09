@@ -1,0 +1,77 @@
+---
+source: tests/compile.rs
+expression: "compile_text(&mut vm, src)"
+---
+; proto main: nparams=0 has_rest=false window=4 consts=1 upvals=0 protos=1
+0000  GETGLOBAL   r2, k0                ;  call/cc
+0001  CLOSURE     r3, p0
+0002  CALL        r2, 2, 2              ; 1 arg, 1 result
+0003  MOVE        r1, r2
+0004  TAILCALL    r1, 1                 ; 0 args
+
+; proto main.p0: nparams=1 has_rest=false window=5 consts=1 upvals=0 protos=2
+0000  GETGLOBAL   r2, k0                ;  with-exception-handler
+0001  CLOSURE     r3, p0
+0002  CLOSURE     r4, p1
+0003  TAILCALL    r2, 3                 ; 2 args
+
+; proto main.p0.p0: nparams=1 has_rest=false window=5 consts=1 upvals=1 protos=1
+;   u0 <- parent local r0
+0000  GETGLOBAL   r3, k0                ;  call/cc
+0001  CLOSURE     r4, p0
+0002  CALL        r3, 2, 2              ; 1 arg, 1 result
+0003  MOVE        r2, r3
+0004  TAILCALL    r2, 1                 ; 0 args
+
+; proto main.p0.p0.p0: nparams=1 has_rest=false window=4 consts=0 upvals=2 protos=1
+;   u0 <- parent upvalue u0
+;   u1 <- parent local r0
+0000  GETUPVAL    r2, u0
+0001  CLOSURE     r3, p0
+0002  TAILCALL    r2, 2                 ; 1 arg
+
+; proto main.p0.p0.p0.p0: nparams=0 has_rest=false window=5 consts=1 upvals=2 protos=1
+;   u0 <- parent upvalue u1
+;   u1 <- parent local r0
+0000  GETUPVAL    r1, u0
+0001  MOVE        r4, r1
+0002  PRIMCALL    r3, 2, 21             ; prim 21, 1 arg
+0003  MOVE        r2, r3
+0004  TEST        r2, 0                 ; skip if r2
+0005  JMP         +2                    ; -> 0008
+0006  LOADK       r0, k0                ; sym
+0007  RETURN1     r0
+0008  GETUPVAL    r2, u1
+0009  CLOSURE     r3, p0
+0010  TAILCALL    r2, 2                 ; 1 arg
+
+; proto main.p0.p0.p0.p0.p0: nparams=0 has_rest=false window=3 consts=1 upvals=1 protos=0
+;   u0 <- parent upvalue u0
+0000  GETGLOBAL   r1, k0                ;  raise-continuable
+0001  GETUPVAL    r2, u0
+0002  TAILCALL    r1, 2                 ; 1 arg
+
+; proto main.p0.p1: nparams=0 has_rest=false window=4 consts=1 upvals=1 protos=2
+;   u0 <- parent local r0
+0000  GETGLOBAL   r1, k0                ;  call-with-values
+0001  CLOSURE     r2, p0
+0002  CLOSURE     r3, p1
+0003  TAILCALL    r1, 3                 ; 2 args
+
+; proto main.p0.p1.p0: nparams=0 has_rest=false window=3 consts=2 upvals=0 protos=0
+0000  GETGLOBAL   r1, k0                ; raise
+0001  LOADK       r2, k1                ; boom
+0002  TAILCALL    r1, 2                 ; 1 arg
+
+; proto main.p0.p1.p1: nparams=0 has_rest=true window=4 consts=0 upvals=1 protos=1
+;   u0 <- parent upvalue u0
+0000  GETUPVAL    r2, u0
+0001  CLOSURE     r3, p0
+0002  TAILCALL    r2, 2                 ; 1 arg
+
+; proto main.p0.p1.p1.p0: nparams=0 has_rest=false window=4 consts=2 upvals=1 protos=0
+;   u0 <- parent local r0
+0000  GETGLOBAL   r1, k0                ;  apply
+0001  GETGLOBAL   r2, k1                ;  values
+0002  GETUPVAL    r3, u0
+0003  TAILCALL    r1, 3                 ; 2 args

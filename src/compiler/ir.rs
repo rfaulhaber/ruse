@@ -8,7 +8,7 @@
 //! The core forms are `quote`, `if`, `define`, `set!`, `lambda`, `begin`, `let` and
 //! `letrec`/`letrec*`; everything else the M4 slice accepts — `and`, `or`, `when`,
 //! `unless`, `cond`, `case`, `let*`, named `let`, `do`, `let-values`/`let*-values`,
-//! `define-values`, `quasiquote` — is *derived*: lowered here by construction into the
+//! `define-values`, `guard`, `quasiquote` — is *derived*: lowered by construction into the
 //! core IR, exactly the desugarings R7RS §7.3 writes as macros. M8 re-expresses these as
 //! a bootstrap `syntax-rules` prelude; until then two hygiene limits are accepted: the
 //! generated calls to `cons`/`append`/`list`/`eqv?` resolve like ordinary code (a user
@@ -186,7 +186,7 @@ impl Ir {
 /// Keywords the compiler knows it does not compile yet, and when it will.
 fn unsupported_milestone(name: &str) -> Option<&'static str> {
     Some(match name {
-        "guard" | "parameterize" => "M7",
+        "parameterize" => "M7",
         "define-syntax" | "let-syntax" | "letrec-syntax" | "syntax-rules"
         | "define-record-type" | "import" | "include" | "include-ci" | "cond-expand" => "M8",
         "delay" | "delay-force" | "case-lambda" => "M9",
@@ -385,6 +385,7 @@ impl Lowerer {
                 "do" => return self.do_form(elems, span),
                 "let-values" => return self.let_values(elems, span, false),
                 "let*-values" => return self.let_values(elems, span, true),
+                "guard" => return self.guard(elems, span),
                 "quasiquote" => return self.quasiquote_form(elems, span),
                 "unquote" | "unquote-splicing" => {
                     return Err(CompileError::BadSyntax {
@@ -1290,6 +1291,117 @@ impl Lowerer {
         })
     }
 
+    // ------------------------------------------------------------ guard
+
+    /// `guard`, expanded as R7RS §7.3 writes it over the prelude's reserved names. The
+    /// handler leaves the raise through `guard-k` before evaluating any clause, so the
+    /// clauses run after the body's `dynamic-wind` after thunks. When none matches it
+    /// re-enters the raise through `handler-k` and re-raises there, in the dynamic
+    /// environment of the original `raise-continuable`.
+    fn guard(&mut self, elems: &[Expr], span: Span) -> Result<Ir, CompileError> {
+        let shape = || CompileError::BadSyntax {
+            form: "guard",
+            detail: "expected (guard (var clause...) body...)".to_string(),
+            span: ss(span),
+        };
+        let [_, Expr::List(spec, _), body @ ..] = elems else {
+            return Err(shape());
+        };
+        let [Expr::Symbol(var, _), clauses @ ..] = spec.as_slice() else {
+            return Err(shape());
+        };
+        if body.is_empty() {
+            return Err(CompileError::BadSyntax {
+                form: "guard",
+                detail: "guard needs a body".to_string(),
+                span: ss(span),
+            });
+        }
+        let guard_k = self.gensym("guard-k");
+        let handler_k = self.gensym("handler-k");
+        let condition = self.gensym("condition");
+        let args = self.gensym("args");
+        let local = |name: &str| Ir::Var(name.to_string(), span);
+
+        let reraise = call(
+            local(&handler_k),
+            vec![lambda_of(
+                Vec::new(),
+                call(
+                    Ir::Var(alias("raise-continuable"), span),
+                    vec![local(&condition)],
+                    span,
+                ),
+                span,
+            )],
+            span,
+        );
+        let selected =
+            self.with_scope(vec![var.clone()], |me| me.cond_clauses(clauses, reraise))?;
+        let clause_body = Ir::Let {
+            bindings: vec![IrBinding::new(var.clone(), local(&condition))],
+            body: vec![selected],
+            span,
+        };
+        let escape = lambda_of(
+            vec![handler_k],
+            call(
+                local(&guard_k),
+                vec![lambda_of(Vec::new(), clause_body, span)],
+                span,
+            ),
+            span,
+        );
+        let handler = lambda_of(
+            vec![condition],
+            call(
+                call(Ir::Var(alias("call/cc"), span), vec![escape], span),
+                Vec::new(),
+                span,
+            ),
+            span,
+        );
+
+        let body = Ir::Begin {
+            body: self.body_ir(body, span)?,
+            span,
+        };
+        let deliver = lambda_of(
+            Vec::new(),
+            call(
+                Ir::Var(alias("apply"), span),
+                vec![Ir::Var(alias("values"), span), local(&args)],
+                span,
+            ),
+            span,
+        );
+        let thunk = lambda_of(
+            Vec::new(),
+            values_call(
+                body,
+                Vec::new(),
+                Some(args),
+                vec![call(local(&guard_k), vec![deliver], span)],
+                span,
+            ),
+            span,
+        );
+        let install = lambda_of(
+            vec![guard_k],
+            call(
+                Ir::Var(alias("with-exception-handler"), span),
+                vec![handler, thunk],
+                span,
+            ),
+            span,
+        );
+        Ok(call(
+            call(Ir::Var(alias("call/cc"), span), vec![install], span),
+            Vec::new(),
+            span,
+        ))
+    }
+
     // ------------------------------------------------------------ conditionals
 
     /// `(and ...)`: `#f` is the only false value, so the R7RS desugaring needs no
@@ -1380,16 +1492,19 @@ impl Lowerer {
                 span: ss(span),
             });
         }
-        self.cond_clauses(&elems[1..], span)
+        // No clause matching leaves the value unspecified.
+        let exhausted = Ir::Begin {
+            body: Vec::new(),
+            span,
+        };
+        self.cond_clauses(&elems[1..], exhausted)
     }
 
-    fn cond_clauses(&mut self, clauses: &[Expr], span: Span) -> Result<Ir, CompileError> {
+    /// The clause chain of `cond` and `guard`. `exhausted` is what the chain evaluates to
+    /// when no clause matches; an `else` clause makes it unreachable, so it is dropped.
+    fn cond_clauses(&mut self, clauses: &[Expr], exhausted: Ir) -> Result<Ir, CompileError> {
         let Some((clause, rest)) = clauses.split_first() else {
-            // No clause matched: unspecified.
-            return Ok(Ir::Begin {
-                body: Vec::new(),
-                span,
-            });
+            return Ok(exhausted);
         };
         let Expr::List(parts, cspan) = clause else {
             return Err(CompileError::BadSyntax {
@@ -1430,7 +1545,7 @@ impl Lowerer {
             [test] => {
                 let t = self.gensym("cond");
                 let test = self.form(test, false)?;
-                let rest = self.cond_clauses(rest, span)?;
+                let rest = self.cond_clauses(rest, exhausted)?;
                 Ok(Ir::Let {
                     bindings: vec![IrBinding::new(t.clone(), test)],
                     body: vec![Ir::If {
@@ -1446,7 +1561,7 @@ impl Lowerer {
                 let t = self.gensym("cond");
                 let test = self.form(test, false)?;
                 let recv = self.form(recv, false)?;
-                let rest = self.cond_clauses(rest, span)?;
+                let rest = self.cond_clauses(rest, exhausted)?;
                 Ok(Ir::Let {
                     bindings: vec![IrBinding::new(t.clone(), test)],
                     body: vec![Ir::If {
@@ -1468,7 +1583,7 @@ impl Lowerer {
                     body: self.sequence(seq)?,
                     span: *cspan,
                 }),
-                els: Some(Box::new(self.cond_clauses(rest, span)?)),
+                els: Some(Box::new(self.cond_clauses(rest, exhausted)?)),
                 span: *cspan,
             }),
         }
@@ -1951,4 +2066,17 @@ fn values_call(
         args: vec![producer, consumer],
         span,
     }
+}
+
+fn call(head: Ir, args: Vec<Ir>, span: Span) -> Ir {
+    Ir::Call {
+        head: Box::new(head),
+        args,
+        span,
+    }
+}
+
+/// `(lambda (params...) body)`.
+fn lambda_of(params: Vec<String>, body: Ir, span: Span) -> Ir {
+    Ir::Lambda(IrLambda::new(None, params, None, vec![body], span))
 }

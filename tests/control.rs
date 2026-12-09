@@ -966,3 +966,143 @@ fn an_error_object_prints_as_its_description_in_both_styles() {
         format!("#<error outer: {want}>")
     );
 }
+
+#[test]
+fn an_uncaught_raise_inside_dynamic_wind_runs_the_after_thunk_and_is_reported() {
+    let mut vm = vm();
+    eval(&mut vm, NOTE);
+    let e = eval_err(
+        &mut vm,
+        "(dynamic-wind (lambda () (note 'in)) (lambda () (error \"bad thing:\" 42)) (lambda () (note 'out)))",
+    );
+    assert_eq!(e.to_string(), "bad thing: 42");
+    assert_eq!(show(&mut vm, "(reverse log)"), "(in out)");
+}
+
+#[test]
+fn with_exception_handler_pops_its_handler_after_a_multi_value_return() {
+    let mut vm = vm();
+    assert_eq!(
+        show(
+            &mut vm,
+            "(with-exception-handler (lambda (e) 'outer) \
+               (lambda () \
+                 (call-with-values \
+                   (lambda () (with-exception-handler (lambda (e) 'inner) (lambda () (values 1 2)))) \
+                   (lambda (a b) (list a b (raise-continuable 'x))))))"
+        ),
+        "(1 2 outer)"
+    );
+}
+
+#[test]
+fn raise_continuable_restores_the_handler_list_after_a_handler_returns_several_values() {
+    let mut vm = vm();
+    assert_eq!(
+        show(
+            &mut vm,
+            "(with-exception-handler (lambda (e) (values 1 2)) \
+               (lambda () \
+                 (call-with-values (lambda () (raise-continuable 'a)) \
+                   (lambda (x y) \
+                     (list x y (call-with-values (lambda () (raise-continuable 'b)) list))))))"
+        ),
+        "(1 2 (1 2))"
+    );
+}
+
+#[test]
+fn guard_selects_a_clause_or_reraises() {
+    let mut vm = vm();
+    for (src, want) in [
+        (
+            "(guard (e (#t (list 'caught e))) (raise 'boom))",
+            "(caught boom)",
+        ),
+        (
+            "(guard (e ((symbol? e) 'sym) ((string? e) 'str)) (raise \"s\"))",
+            "str",
+        ),
+        (
+            "(guard (e ((assq 'a e) => cdr) ((assq 'b e))) (raise (list (cons 'a 42))))",
+            "42",
+        ),
+        (
+            "(guard (e ((assq 'a e) => cdr) ((assq 'b e))) (raise (list (cons 'b 23))))",
+            "(b . 23)",
+        ),
+        ("(guard (e (else 'other)) (raise 1))", "other"),
+        ("(guard (e (#f 'no)) 'fine)", "fine"),
+        (
+            "(call-with-values (lambda () (guard (e (#t 0)) (values 1 2))) list)",
+            "(1 2)",
+        ),
+        (
+            "(guard (e ((error-object? e) (list (error-object-message e) (error-object-irritants e)))) (error \"bad thing:\" 42 'foo))",
+            "(\"bad thing:\" (42 foo))",
+        ),
+        // No clause matches: re-raised to the enclosing guard.
+        (
+            "(guard (e ((number? e) (* e 2))) (guard (e2 ((string? e2) 'inner)) (raise 21)))",
+            "42",
+        ),
+        // The re-raise is continuable and happens in the dynamic environment of the original raise.
+        (
+            "(with-exception-handler (lambda (e) 10) (lambda () (guard (e ((string? e) 'no)) (+ 1 (raise-continuable 5)))))",
+            "11",
+        ),
+        // Clause bodies run in the guard's dynamic environment: after thunks first.
+        (
+            "(let ((log '())) (guard (e (#t (set! log (cons 'handler log)))) (dynamic-wind (lambda () (set! log (cons 'in log))) (lambda () (raise 'x)) (lambda () (set! log (cons 'out log))))) (reverse log))",
+            "(in out handler)",
+        ),
+    ] {
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
+    let e = eval_err(&mut vm, "(guard (e ((string? e) 'no)) (raise 42))");
+    assert_eq!(e.to_string(), "uncaught exception: 42");
+}
+
+#[test]
+fn a_malformed_guard_is_refused_at_compile_time() {
+    let mut vm = vm();
+    for src in [
+        "(guard)",
+        "(guard e (#t 1) 2)",
+        "(guard () 1)",
+        "(guard (1 (#t 1)) 2)",
+        "(guard (e (#t 1)))",
+        "(guard (e (else 1) (#t 2)) (raise 'x))",
+    ] {
+        assert!(
+            matches!(
+                eval_err(&mut vm, src),
+                RuseError::Compile(ruse::CompileError::BadSyntax { .. })
+            ),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn redefining_the_control_procedures_does_not_reach_into_guard() {
+    let mut vm = vm();
+    for name in [
+        "call/cc",
+        "with-exception-handler",
+        "raise-continuable",
+        "call-with-values",
+        "apply",
+        "values",
+    ] {
+        eval(&mut vm, &format!("(define ({name} . a) 'hijacked)"));
+    }
+    assert_eq!(
+        show(
+            &mut vm,
+            "(guard (e ((symbol? e) (list 'caught e))) (raise 'boom))"
+        ),
+        "(caught boom)"
+    );
+    assert_eq!(show(&mut vm, "(guard (e (#t 0)) 1 2)"), "2");
+}

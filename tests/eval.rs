@@ -261,7 +261,7 @@ fn runtime_errors_are_typed_and_carry_spans() {
 fn compile_errors_name_their_milestone() {
     let mut vm = vm();
 
-    let err = eval_err(&mut vm, "(guard (e (#t 1)) 2)");
+    let err = eval_err(&mut vm, "(parameterize ((p 1)) 2)");
     assert!(matches!(
         err,
         RuseError::Compile(ruse::CompileError::Unsupported {

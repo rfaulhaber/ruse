@@ -92,6 +92,10 @@ const SNIPPETS: &[(&str, &str)] = &[
         "letrec_capture_before_init",
         "(letrec* ((x (begin (f (lambda () x)) 42))) x)",
     ),
+    (
+        "guard_one_clause",
+        "(guard (e ((symbol? e) 'sym)) (raise 'boom))",
+    ),
 ];
 
 fn compile_text(vm: &mut Vm, src: &str) -> String {
