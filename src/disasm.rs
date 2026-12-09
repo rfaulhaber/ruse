@@ -266,7 +266,7 @@ fn render(heap: &Heap, proto: &Proto, pc: usize, op: Op, insn: Insn) -> (String,
         Op::CaptureCc => (format!("r{a}"), String::new()),
         Op::WindPush => (format!("r{a}, r{b}"), String::new()),
         Op::WindPop | Op::HandlerPop => (String::new(), String::new()),
-        Op::HandlerPush => (format!("r{a}, {:+}", insn.sbx()), target(insn.sbx())),
+        Op::HandlerPush => (format!("r{a}"), String::new()),
         Op::Raise => {
             let comment = if b == 1 { "continuable" } else { "" };
             (format!("r{a}, {b}"), comment.to_string())
@@ -381,6 +381,7 @@ fn const_text(heap: &Heap, v: Value) -> String {
         Some(HeapTag::RecordType) => "#<record-type>".to_string(),
         Some(HeapTag::NativeProc) => "#<native-proc>".to_string(),
         Some(HeapTag::Continuation) => "#<continuation>".to_string(),
+        Some(HeapTag::ErrorObject) => "#<error-object>".to_string(),
         None => "#<invalid>".to_string(),
     }
 }

@@ -236,7 +236,7 @@ fn every_opcode_renders() {
             Insn::iabc(Op::CaptureCc, 2, 0, 0),
             Insn::iabc(Op::WindPush, 0, 1, 0),
             Insn::iabc(Op::WindPop, 0, 0, 0),
-            Insn::iasbx(Op::HandlerPush, 0, 3),
+            Insn::iasbx(Op::HandlerPush, 0, 0),
             Insn::iabc(Op::HandlerPop, 0, 0, 0),
             Insn::iabc(Op::Raise, 0, 1, 0),
             Insn::iabc(Op::Raise, 0, 0, 0),

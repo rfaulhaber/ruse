@@ -21,6 +21,7 @@ use crate::num::{BigRational, Complex};
 use crate::span::Span;
 use crate::value::Value;
 use crate::value::layout::{GcHeader, HeapTag};
+use crate::vm::error::VmError;
 
 /// Write an object's header. The allocator's only route to it.
 pub(crate) fn set_header<T: HeapObject>(obj: &mut T, header: GcHeader) {
@@ -684,7 +685,7 @@ unsafe impl HeapObject for NativeProc {
 }
 
 /// One saved activation of a [`Snapshot`]: the VM's frame fields, mirrored here because
-/// this module must not depend on the VM.
+/// this module imports nothing from the VM but its leaf [`VmError`] type.
 pub struct SavedFrame {
     /// The code the frame was running.
     pub proto: Rc<Proto>,
@@ -766,5 +767,78 @@ unsafe impl HeapObject for Continuation {
     fn extra_bytes(&self) -> usize {
         self.snapshot.regs.capacity() * size_of::<Value>()
             + self.snapshot.frames.capacity() * size_of::<SavedFrame>()
+    }
+}
+
+/// Which family of failure an [`ErrorObject`] reports, which is all `read-error?` and
+/// `file-error?` ask.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorKind {
+    /// Raised by `error`.
+    User,
+    /// A file operation failed. Nothing produces it before the port library exists.
+    File,
+    /// The reader refused its input. Nothing produces it before `read` exists.
+    Read,
+    /// A fault of the VM itself, carried in [`ErrorObject::source`].
+    Vm,
+}
+
+/// The condition object `error` makes and the VM makes for its own faults: a message, the
+/// irritants that illustrate it, and the family it belongs to.
+///
+/// Immutable once built. A VM fault keeps its typed [`VmError`] so that a declined fault
+/// reaches the embedder unchanged; that box owns buffers, which is why the sweep has to run
+/// this object's `Drop`.
+#[repr(C)]
+pub struct ErrorObject {
+    pub(crate) header: GcHeader,
+    /// What went wrong, conventionally a string.
+    pub message: Value,
+    /// The objects the message is about, as a Scheme list.
+    pub irritants: Value,
+    /// The family of failure, which the kind predicates read.
+    pub kind: ErrorKind,
+    /// The original fault, for [`ErrorKind::Vm`].
+    pub source: Option<Box<VmError>>,
+}
+
+impl ErrorObject {
+    pub(crate) fn new(
+        message: Value,
+        irritants: Value,
+        kind: ErrorKind,
+        source: Option<Box<VmError>>,
+    ) -> Self {
+        Self {
+            header: GcHeader::unlinked(HeapTag::ErrorObject),
+            message,
+            irritants,
+            kind,
+            source,
+        }
+    }
+}
+
+impl Header for ErrorObject {
+    fn header_mut(&mut self) -> &mut GcHeader {
+        &mut self.header
+    }
+}
+
+// SAFETY: `#[repr(C)]` with `GcHeader` first, asserted in `layout`, and `TAG` is the tag
+// the allocator writes into that header. `trace_fields` reports the message and the
+// irritant list, which are the only `Value`s the object holds: the boxed `VmError` is plain
+// data.
+unsafe impl HeapObject for ErrorObject {
+    const TAG: HeapTag = HeapTag::ErrorObject;
+
+    fn trace_fields(&self, tracer: &mut Tracer<'_>) {
+        tracer.mark(self.message);
+        tracer.mark(self.irritants);
+    }
+
+    fn extra_bytes(&self) -> usize {
+        self.source.as_ref().map_or(0, |_| size_of::<VmError>())
     }
 }

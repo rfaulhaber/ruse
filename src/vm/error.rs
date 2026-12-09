@@ -120,6 +120,10 @@ pub enum VmErrorKind {
     /// Reaching this is a bug in ruse, not in the user's program, and the message says so.
     #[error("internal VM error (this is a ruse bug): {detail}")]
     Internal { detail: String },
+    /// A raised object that no handler took. `description` is what
+    /// [`describe`](crate::rt::errors::describe) says of it, and is the whole message.
+    #[error("{description}")]
+    Uncaught { description: String },
 }
 
 impl VmErrorKind {

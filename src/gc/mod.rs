@@ -37,9 +37,11 @@ use crate::num::Num;
 use crate::value::Value;
 use crate::value::layout::{Color, GcHeader, HeapTag};
 use crate::value::object::{
-    Bignum, Bytevector, Closure, Compnum, CompnumRepr, Continuation, HeapObject, NativeProc, Pair,
-    Ratnum, Record, RecordType, Snapshot, Str, Symbol, UpvalueCell, Vector, set_header,
+    Bignum, Bytevector, Closure, Compnum, CompnumRepr, Continuation, ErrorKind, ErrorObject,
+    HeapObject, NativeProc, Pair, Ratnum, Record, RecordType, Snapshot, Str, Symbol, UpvalueCell,
+    Vector, set_header,
 };
+use crate::vm::error::VmError;
 
 /// Floor for the collection threshold: below this, collecting costs more than the memory it
 /// returns.
@@ -225,6 +227,18 @@ impl Heap {
     /// count toward the collection trigger and every capture is paid for there.
     pub(crate) fn continuation(&mut self, snapshot: Snapshot) -> Value {
         self.alloc(Continuation::new(snapshot))
+    }
+
+    /// Allocate an error object. A VM fault passes the original `source` so that a declined
+    /// fault can be reported as itself; the object owns it, so the sweep drops it.
+    pub(crate) fn error_object(
+        &mut self,
+        message: Value,
+        irritants: Value,
+        kind: ErrorKind,
+        source: Option<Box<VmError>>,
+    ) -> Value {
+        self.alloc(ErrorObject::new(message, irritants, kind, source))
     }
 
     /// Allocate a record instance of `rtype`.
@@ -640,6 +654,7 @@ unsafe fn trace_object(p: *mut GcHeader, tracer: &mut Tracer<'_>) {
             HeapTag::Ratnum => (*p.cast::<Ratnum>()).trace_fields(tracer),
             HeapTag::Compnum => (*p.cast::<Compnum>()).trace_fields(tracer),
             HeapTag::Continuation => (*p.cast::<Continuation>()).trace_fields(tracer),
+            HeapTag::ErrorObject => (*p.cast::<ErrorObject>()).trace_fields(tracer),
         }
     }
 }
@@ -676,6 +691,7 @@ unsafe fn drop_object(p: *mut GcHeader) {
             HeapTag::Ratnum => drop_as::<Ratnum>(p),
             HeapTag::Compnum => drop_as::<Compnum>(p),
             HeapTag::Continuation => drop_as::<Continuation>(p),
+            HeapTag::ErrorObject => drop_as::<ErrorObject>(p),
         }
     }
 }
@@ -716,6 +732,7 @@ unsafe fn object_bytes(p: *mut GcHeader) -> usize {
             HeapTag::Ratnum => size_as::<Ratnum>(p),
             HeapTag::Compnum => size_as::<Compnum>(p),
             HeapTag::Continuation => size_as::<Continuation>(p),
+            HeapTag::ErrorObject => size_as::<ErrorObject>(p),
         }
     }
 }
@@ -734,6 +751,7 @@ mod tests {
     use crate::num::BigRational;
     use crate::value::object::SavedFrame;
     use crate::value::{FIXNUM_MAX, FIXNUM_MIN};
+    use crate::vm::error::VmErrorKind;
 
     /// A root set built from a plain vector of values, which is the shape the VM's register
     /// file will have.
@@ -1382,5 +1400,37 @@ mod tests {
         assert_eq!(collect(&mut heap, &()).freed, 6);
         assert_eq!(heap.live_objects(), 0);
         assert_eq!(Rc::strong_count(&proto), 1);
+    }
+
+    /// An error object is the only root of its message and irritants, and sweeping it must run
+    /// the `Drop` of the `VmError` it boxes, whose buffers nothing else would release; Miri's
+    /// leak check is what notices a sweep that only deallocates.
+    #[test]
+    fn error_object_survives_collection() {
+        let mut heap = Heap::new();
+        let message = heap.string("bad thing:");
+        let irritant = heap.string("irritant");
+        let irritants = heap.cons(irritant, Value::NIL);
+        let source = VmError::new(VmErrorKind::UnboundVariable {
+            name: "frobnicate".to_string(),
+        });
+        let e = heap.error_object(
+            message,
+            irritants,
+            ErrorKind::Vm,
+            Some(Box::new(source.clone())),
+        );
+        assert_eq!(heap.tag_of(e), Some(HeapTag::ErrorObject));
+
+        // Only the error object is rooted; everything else is reached through it.
+        assert_eq!(collect(&mut heap, &Roots(vec![e])).freed, 0);
+        let obj = heap.get::<ErrorObject>(e).unwrap();
+        assert_eq!((obj.message, obj.irritants), (message, irritants));
+        assert_eq!(obj.kind, ErrorKind::Vm);
+        assert_eq!(obj.source.as_deref(), Some(&source));
+        assert!(heap.contains(irritant));
+
+        assert_eq!(collect(&mut heap, &()).freed, 4);
+        assert_eq!(heap.live_objects(), 0);
     }
 }

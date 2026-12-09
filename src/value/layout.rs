@@ -36,8 +36,8 @@
 use core::mem::{align_of, offset_of, size_of};
 
 use crate::value::object::{
-    Bignum, Bytevector, Closure, Compnum, Continuation, NativeProc, Pair, Ratnum, Record,
-    RecordType, Str, Symbol, UpvalueCell, Vector,
+    Bignum, Bytevector, Closure, Compnum, Continuation, ErrorObject, NativeProc, Pair, Ratnum,
+    Record, RecordType, Str, Symbol, UpvalueCell, Vector,
 };
 
 /// Bits set in every boxed value: the sign bit, the eleven exponent bits and the quiet-NaN
@@ -138,6 +138,8 @@ pub enum HeapTag {
     Compnum = 12,
     /// [`Continuation`]: a copy of the stack below the frame that captured it.
     Continuation = 13,
+    /// [`ErrorObject`]: what `raise` hands a handler for an `error` call or a VM fault.
+    ErrorObject = 14,
 }
 
 /// The first field of every heap object.
@@ -248,6 +250,7 @@ const _: () = {
     assert!(offset_of!(Ratnum, header) == 0);
     assert!(offset_of!(Compnum, header) == 0);
     assert!(offset_of!(Continuation, header) == 0);
+    assert!(offset_of!(ErrorObject, header) == 0);
 
     // Payloads start where the header ends. These catch a field reordering or a lost
     // `repr(C)` — either of which would leave the collector reading a `Vec`'s pointer as a
@@ -272,6 +275,8 @@ const _: () = {
     assert!(offset_of!(Ratnum, value) == 16);
     assert!(offset_of!(Compnum, value) == 16);
     assert!(offset_of!(Continuation, snapshot) == 16);
+    assert!(offset_of!(ErrorObject, message) == 16);
+    assert!(offset_of!(ErrorObject, irritants) == 24);
 
     // A pair is the allocation the runtime makes most; keep an eye on its size.
     assert!(size_of::<Pair>() == 32);

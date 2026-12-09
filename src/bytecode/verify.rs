@@ -6,9 +6,8 @@
 //! - every register operand names a register inside the frame's window, and the window
 //!   itself is at most [`Proto::MAX_WINDOW`];
 //! - every constant, child-prototype and upvalue index is in bounds;
-//! - every static control transfer — `JMP`, `HANDLERPUSH`, and the skip of the comparison
-//!   family — lands on a real instruction, and never on an `EXTRAARG` or an open-block
-//!   consumer;
+//! - every static control transfer — `JMP` and the skip of the comparison family — lands
+//!   on a real instruction, and never on an `EXTRAARG` or an open-block consumer;
 //! - `LOADKX` and `EXTRAARG` occur only as an adjacent pair;
 //! - open blocks pair up: an instruction that leaves one (a `CALL` with `C=0`, any `APPLY`)
 //!   is immediately followed by one that takes it (a `CALL`, `TAILCALL` or `PRIMCALL` with
@@ -621,7 +620,7 @@ fn verify_one(proto: &Proto, parent: Option<&Proto>, label: &str) -> Result<(), 
             }
             Op::HandlerPush => {
                 s.reg(ra)?;
-                s.transfer(insn.sbx().into())?;
+                s.zero("sBx", insn.bx().into())?;
             }
             Op::Raise => {
                 s.reg(ra)?;
@@ -863,12 +862,17 @@ mod tests {
     }
 
     #[test]
-    fn handler_targets_are_checked_like_jumps() {
-        let p = proto(vec![Insn::iasbx(Op::HandlerPush, 0, 9), ret1(0)]);
+    fn handlerpush_offset_must_be_zero() {
+        let p = proto(vec![Insn::iasbx(Op::HandlerPush, 0, 1), ret1(0)]);
         assert_eq!(
             kind_of(&p),
-            VerifyErrorKind::JumpOutOfBounds { target: 10, len: 2 }
+            VerifyErrorKind::NonzeroUnusedField {
+                field: "sBx",
+                value: 1
+            }
         );
+        let p = proto(vec![Insn::iasbx(Op::HandlerPush, 0, 0), ret1(0)]);
+        assert_eq!(verify(&p), Ok(()));
     }
 
     #[test]

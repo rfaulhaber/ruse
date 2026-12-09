@@ -124,3 +124,39 @@
           (%set-handlers! '())
           ((cadr (car winds)))
           (%unwind-all)))))
+
+(define (with-exception-handler handler thunk)
+  (%handler-push handler)
+  (call-with-values thunk
+    (lambda results
+      (%handler-pop)
+      (apply values results))))
+
+;; The handler runs with the outer handlers installed, and its values are the raise's.
+(define (raise-continuable obj)
+  (let ((handlers (%handlers)))
+    (if (null? handlers)
+        (%uncaught obj)
+        (begin
+          (%set-handlers! (cdr handlers))
+          (call-with-values
+            (lambda () ((car handlers) obj))
+            (lambda results
+              (%set-handlers! handlers)
+              (apply values results)))))))
+
+;; A handler that returns is itself an error, raised while the outer handlers are still
+;; installed. The raise never returns, so the VM discards the caller's stack and the handler
+;; runs with the whole frame budget.
+(define (raise obj)
+  (%never-returns)
+  (let ((handlers (%handlers)))
+    (if (null? handlers)
+        (%uncaught obj)
+        (begin
+          (%set-handlers! (cdr handlers))
+          ((car handlers) obj)
+          (raise (%make-error-object "exception handler returned from a non-continuable raise:" (list obj)))))))
+
+(define (error message . irritants)
+  (raise (%make-error-object message irritants)))

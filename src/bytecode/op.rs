@@ -217,12 +217,14 @@ ops! {
     0x39 WindPush "WINDPUSH" Abc;
     /// Drop the innermost wind record. It rejects when the wind list is empty. No operands.
     0x3A WindPop "WINDPOP" Abc;
-    /// Push exception handler RA, with `PC + sBx` as the escape target. The target is
-    /// used only by the `guard` lowering: `with-exception-handler` is **non-transferring**
-    /// (a frozen R7RS decision — `raise-continuable` returns to the raise point), so the
-    /// spec draft's unconditional "on raise, control transfers" wording is superseded.
+    /// Push exception handler RA onto the handler list. The VM only records it; `raise` and
+    /// `raise-continuable`, in the prelude, are what call it. `sBx` is unused and must encode
+    /// zero: `with-exception-handler` is **non-transferring** (a frozen R7RS decision —
+    /// `raise-continuable` returns to the raise point) and `guard` lowers to `call/cc`, so
+    /// no handler has an escape target, and the spec draft's "on raise, control transfers"
+    /// wording is superseded.
     0x3B HandlerPush "HANDLERPUSH" Asbx;
-    /// Pop the top handler. No operands.
+    /// Drop the innermost handler. It rejects when the handler list is empty. No operands.
     0x3C HandlerPop "HANDLERPOP" Abc;
     /// Raise the condition in RA. B is a flag: 1 = continuable. C unused.
     0x3D Raise "RAISE" Abc;

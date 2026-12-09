@@ -56,7 +56,7 @@ expression: "disassemble(&heap, &proto)"
 0048  CAPTURECC   r2
 0049  WINDPUSH    r0, r1
 0050  WINDPOP
-0051  HANDLERPUSH r0, +3                ; -> 0055
+0051  HANDLERPUSH r0
 0052  HANDLERPOP
 0053  RAISE       r0, 1                 ; continuable
 0054  RAISE       r0, 0

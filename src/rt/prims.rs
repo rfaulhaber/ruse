@@ -193,6 +193,7 @@ pub fn install(prims: &mut PrimTable, heap: &mut Heap, globals: &mut Globals) {
         .map(|&(name, min, max, func)| (name, min, max, NativeImpl::One(func)));
     let dynamics = rt::dynamic::DEFS
         .iter()
+        .chain(rt::errors::DEFS)
         .map(|&(name, min, max, func)| (name, min, max, NativeImpl::One(func)));
     for (name, min, max, func) in one.chain(many).chain(lists).chain(cells).chain(dynamics) {
         let index = prims.register(PrimDef {
@@ -616,6 +617,36 @@ mod tests {
             let index = prims.lookup(name).map(|(index, _)| index);
             assert_eq!(index, Some(102 + offset as u32), "{name}");
             assert!(globals.lookup_value(heap.symbol(name)).is_none(), "{name}");
+            assert!(
+                globals.lookup_value(heap.symbol(&alias(name))).is_some(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_error_natives_follow_the_dynamic_ones_and_keep_their_helpers_private() {
+        let (prims, mut heap, globals) = boot();
+        assert_eq!(
+            prims.lookup("%set-handlers!").map(|(index, _)| index),
+            Some(108)
+        );
+        for (offset, name) in [
+            "error-object?",
+            "error-object-message",
+            "error-object-irritants",
+            "read-error?",
+            "file-error?",
+            "%make-error-object",
+            "%uncaught",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let index = prims.lookup(name).map(|(index, _)| index);
+            assert_eq!(index, Some(109 + offset as u32), "{name}");
+            let public = globals.lookup_value(heap.symbol(name)).is_some();
+            assert_eq!(public, !name.starts_with('%'), "{name}");
             assert!(
                 globals.lookup_value(heap.symbol(&alias(name))).is_some(),
                 "{name}"

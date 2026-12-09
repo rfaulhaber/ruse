@@ -87,6 +87,9 @@ pub fn equal(heap: &Heap, a: Value, b: Value) -> bool {
                     return false;
                 }
             }
+            // An error object is one particular raise: two with the same text are still two
+            // raises, so it is equal? only when eqv?, which already said no.
+            HeapTag::ErrorObject => return false,
             // Everything else — symbols, closures, records, cells — is equal? only when
             // eqv?, which already said no.
             _ => return false,

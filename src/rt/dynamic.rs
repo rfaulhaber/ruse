@@ -2,9 +2,10 @@
 //!
 //! Both are Scheme lists the VM keeps outside the stack, innermost first. A wind record is
 //! `(before after . handlers-at-entry)`, so leaving or entering an extent can restore the
-//! handlers that were in effect around its `dynamic-wind` call. `WINDPUSH`/`WINDPOP` are
-//! thin shells over [`wind_push`] and [`pop`]; the four natives below read and replace the
-//! lists whole, which is all the prelude needs to sequence thunks (a native cannot call one).
+//! handlers that were in effect around its `dynamic-wind` call. `WINDPUSH`/`WINDPOP` and
+//! `HANDLERPUSH`/`HANDLERPOP` are thin shells over [`wind_push`], [`handler_push`] and
+//! [`pop`]; the four natives below read and replace the lists whole, which is all the
+//! prelude needs to sequence thunks (a native cannot call one).
 
 use crate::gc::Heap;
 use crate::rt::prims::{NativeCtx, NativeFn, arg};
@@ -32,6 +33,11 @@ pub fn wind_push(
     let rest = heap.cons(after, handlers);
     let record = heap.cons(before, rest);
     heap.cons(record, winds)
+}
+
+/// `handlers` with `handler` consed on.
+pub fn handler_push(heap: &mut Heap, handlers: Value, handler: Value) -> Value {
+    heap.cons(handler, handlers)
 }
 
 /// The tail of a dynamic-state list. An empty one is a malformed program rather than a ruse
@@ -86,6 +92,17 @@ mod tests {
         // to find a common tail by identity.
         assert_eq!(pop(&heap, winds, "WINDPOP").unwrap(), outer);
         assert_eq!(pop(&heap, outer, "WINDPOP").unwrap(), Value::NIL);
+    }
+
+    #[test]
+    fn pushing_a_handler_conses_it_onto_the_list() {
+        let mut heap = Heap::new();
+        let (outer, inner) = (Value::fixnum(1).unwrap(), Value::fixnum(2).unwrap());
+        let one = handler_push(&mut heap, Value::NIL, outer);
+        let two = handler_push(&mut heap, one, inner);
+        assert_eq!(car(&heap, two).unwrap(), inner);
+        assert_eq!(pop(&heap, two, "HANDLERPOP").unwrap(), one);
+        assert_eq!(car(&heap, one).unwrap(), outer);
     }
 
     #[test]

@@ -61,10 +61,11 @@
 //!
 //! The wind list and the handler list are Scheme lists in `VmState`, so they survive the
 //! stack being replaced, and every continuation carries both. The VM only reads and writes
-//! them (`WINDPUSH`, `WINDPOP` and the prelude's private natives); sequencing the `before`
-//! and `after` thunks is prelude code, because a native cannot call Scheme. An evaluation
-//! that ends in an error is torn down to an empty stack, then [`Vm::execute`] runs the
-//! prelude's `%unwind-all` on it, one run at a time, until no wind record is left.
+//! them (`WINDPUSH`, `WINDPOP`, `HANDLERPUSH`, `HANDLERPOP` and the prelude's private
+//! natives); sequencing the `before` and `after` thunks, and calling a handler, is prelude
+//! code, because a native cannot call Scheme. An evaluation that ends in an error is torn
+//! down to an empty stack, then [`Vm::execute`] runs the prelude's `%unwind-all` on it, one
+//! run at a time, until no wind record is left.
 //!
 //! # Collection happens only at the safepoint
 //!
@@ -919,8 +920,14 @@ impl Vm {
                 self.state.winds =
                     rt::dynamic::pop(&self.heap, self.state.winds, Op::WindPop.mnemonic())?;
             }
-            Op::HandlerPush | Op::HandlerPop => {
-                return unimplemented_op("exception handlers (HANDLERPUSH/HANDLERPOP)", "M7");
+            Op::HandlerPush => {
+                let handler = self.reg(base + a);
+                self.state.handlers =
+                    rt::dynamic::handler_push(&mut self.heap, self.state.handlers, handler);
+            }
+            Op::HandlerPop => {
+                self.state.handlers =
+                    rt::dynamic::pop(&self.heap, self.state.handlers, Op::HandlerPop.mnemonic())?;
             }
             Op::Raise => return unimplemented_op("raise (RAISE)", "M7"),
         }
@@ -1741,7 +1748,7 @@ mod tests {
     fn future_milestone_opcodes_are_typed_refusals() {
         let proto = Rc::new(Proto {
             code: vec![
-                Insn::iasbx(Op::HandlerPush, 0, 0),
+                Insn::iabc(Op::Raise, 0, 0, 0),
                 Insn::iabc(Op::Return1, 0, 0, 0),
             ],
             max_window: 1,

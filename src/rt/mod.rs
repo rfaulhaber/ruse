@@ -9,6 +9,7 @@
 pub mod arith;
 pub mod dynamic;
 pub mod equal;
+pub mod errors;
 pub mod numeric;
 pub mod pairs;
 pub mod prims;
@@ -54,6 +55,7 @@ pub fn type_name(heap: &Heap, v: Value) -> &'static str {
         Some(HeapTag::Bignum | HeapTag::Ratnum | HeapTag::Compnum) => "number",
         Some(HeapTag::Record) => "record",
         Some(HeapTag::RecordType) => "record type",
+        Some(HeapTag::ErrorObject) => "error object",
         None => "unknown value",
     }
 }

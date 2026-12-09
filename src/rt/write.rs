@@ -12,7 +12,9 @@ use crate::gc::Heap;
 use crate::rt::arith::unbox;
 use crate::value::Value;
 use crate::value::layout::HeapTag;
-use crate::value::object::{Bytevector, Closure, NativeProc, Pair, Str, Symbol, Vector};
+use crate::value::object::{
+    Bytevector, Closure, ErrorObject, NativeProc, Pair, Str, Symbol, Vector,
+};
 
 /// Which audience the text is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,51 +26,87 @@ pub enum Style {
 }
 
 /// One pending emission. Structural punctuation that must appear *after* a value's
-/// children is queued as text, which is what keeps the walk iterative.
+/// children is queued as text, which is what keeps the walk iterative. Each task carries
+/// its own style because an error object prints its message and its irritants in different
+/// ones.
 enum Task {
-    Value(Value),
+    Value(Value, Style),
     /// The rest of a list: emits ` elem`… then `)`, or ` . tail)` for improper lists.
-    Cdr(Value),
+    Cdr(Value, Style),
+    /// The rest of an error object's irritants: emits ` irritant` in write style for each.
+    /// A tail that is not a list ends them, since this is a diagnostic and not a datum.
+    Irritants(Value),
     Text(&'static str),
 }
 
 /// Render `v` as text.
 pub fn value_to_string(heap: &Heap, v: Value, style: Style) -> String {
+    render(heap, vec![Task::Value(v, style)])
+}
+
+/// What an error object says: its message in display style, then each irritant in write
+/// style, space-separated. [`describe`](crate::rt::errors::describe) and the printer's
+/// `#<error …>` form both come from here.
+pub(crate) fn error_description(heap: &Heap, e: &ErrorObject) -> String {
+    let mut work = Vec::new();
+    push_description(&mut work, e);
+    render(heap, work)
+}
+
+/// Queue an error object's description, which comes off the stack message first.
+fn push_description(work: &mut Vec<Task>, e: &ErrorObject) {
+    work.push(Task::Irritants(e.irritants));
+    work.push(Task::Value(e.message, Style::Display));
+}
+
+fn render(heap: &Heap, mut work: Vec<Task>) -> String {
     let mut out = String::new();
-    let mut work = vec![Task::Value(v)];
 
     while let Some(task) = work.pop() {
         match task {
             Task::Text(s) => out.push_str(s),
-            Task::Value(v) => {
+            Task::Value(v, style) => {
                 if let Some(p) = heap.get::<Pair>(v) {
                     out.push('(');
-                    work.push(Task::Cdr(p.cdr));
-                    work.push(Task::Value(p.car));
+                    work.push(Task::Cdr(p.cdr, style));
+                    work.push(Task::Value(p.car, style));
                 } else if let Some(vec) = heap.get::<Vector>(v) {
                     out.push_str("#(");
                     work.push(Task::Text(")"));
                     for (i, &elem) in vec.elems.iter().enumerate().rev() {
-                        work.push(Task::Value(elem));
+                        work.push(Task::Value(elem, style));
                         if i > 0 {
                             work.push(Task::Text(" "));
                         }
                     }
+                } else if let Some(e) = heap.get::<ErrorObject>(v) {
+                    // An error object can hold another among its irritants, so it is walked
+                    // like a list rather than by recursing into its description.
+                    out.push_str("#<error ");
+                    work.push(Task::Text(">"));
+                    push_description(&mut work, e);
                 } else {
                     atom(heap, v, style, &mut out);
                 }
             }
-            Task::Cdr(v) => {
+            Task::Cdr(v, style) => {
                 if let Some(p) = heap.get::<Pair>(v) {
                     out.push(' ');
-                    work.push(Task::Cdr(p.cdr));
-                    work.push(Task::Value(p.car));
+                    work.push(Task::Cdr(p.cdr, style));
+                    work.push(Task::Value(p.car, style));
                 } else if v.is_null() {
                     out.push(')');
                 } else {
                     out.push_str(" . ");
                     work.push(Task::Text(")"));
-                    work.push(Task::Value(v));
+                    work.push(Task::Value(v, style));
+                }
+            }
+            Task::Irritants(v) => {
+                if let Some(p) = heap.get::<Pair>(v) {
+                    out.push(' ');
+                    work.push(Task::Irritants(p.cdr));
+                    work.push(Task::Value(p.car, Style::Write));
                 }
             }
         }
@@ -164,8 +202,10 @@ fn atom(heap: &Heap, v: Value, style: Style, out: &mut String) {
         Some(HeapTag::Continuation) => out.push_str("#<continuation>"),
         Some(HeapTag::Record) => out.push_str("#<record>"),
         Some(HeapTag::RecordType) => out.push_str("#<record-type>"),
-        // Pairs and vectors were handled structurally above.
-        Some(HeapTag::Pair | HeapTag::Vector) | None => out.push_str("#<invalid>"),
+        // Pairs, vectors and error objects were handled structurally above.
+        Some(HeapTag::Pair | HeapTag::Vector | HeapTag::ErrorObject) | None => {
+            out.push_str("#<invalid>");
+        }
     }
 }
 

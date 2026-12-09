@@ -635,6 +635,25 @@ fn popping_an_empty_wind_list_is_a_rejection() {
 }
 
 #[test]
+fn popping_an_empty_handler_list_is_a_rejection() {
+    let proto = Proto {
+        code: vec![
+            Insn::iabc(Op::HandlerPop, 0, 0, 0),
+            Insn::iabc(Op::Return1, 0, 0, 0),
+        ],
+        max_window: 1,
+        ..Proto::default()
+    };
+    let e = vm().execute(Rc::new(proto)).unwrap_err();
+    assert_eq!(
+        e.kind,
+        VmErrorKind::Rejected {
+            message: "HANDLERPOP with nothing to pop".to_string()
+        }
+    );
+}
+
+#[test]
 fn dynamic_wind_orders_its_thunks() {
     for (src, want) in [
         (
@@ -686,9 +705,200 @@ fn dynamic_wind_orders_its_thunks() {
              (run)",
             "(before body after after)",
         ),
+        // Jumping between sibling extents that share an outer one leaves only the sibling
+        // and enters only the other; the shared extent is never exited.
+        (
+            "(define k #f) \
+             (define (ext name thunk) \
+               (dynamic-wind (lambda () (note (list 'in name))) thunk (lambda () (note (list 'out name))))) \
+             (ext 'o (lambda () \
+               (ext 'a (lambda () (call/cc (lambda (c) (set! k c))))) \
+               (ext 'b (lambda () (if k (let ((k2 k)) (set! k #f) (k2 #f))))))) \
+             (reverse log)",
+            "((in o) (in a) (out a) (in b) (out b) (in a) (out a) (in b) (out b) (out o))",
+        ),
     ] {
         let mut vm = vm();
         eval(&mut vm, NOTE);
         assert_eq!(show(&mut vm, src), want, "{src}");
     }
+}
+
+#[test]
+fn an_uncaught_raise_says_what_was_raised() {
+    let mut vm = vm();
+    for (src, want) in [
+        ("(raise 42)", "uncaught exception: 42"),
+        ("(raise 'boom)", "uncaught exception: boom"),
+        ("(raise-continuable \"s\")", "uncaught exception: \"s\""),
+        ("(error \"bad thing:\" 42 'foo)", "bad thing: 42 foo"),
+        ("(error \"no irritants\")", "no irritants"),
+        ("(error \"quoted:\" \"str\")", "quoted: \"str\""),
+    ] {
+        let RuseError::Vm(e) = eval_err(&mut vm, src) else {
+            panic!("not a VM error: {src}")
+        };
+        assert_eq!(e.to_string(), want, "{src}");
+        assert_eq!(
+            e.span.map(|s| (s.offset(), s.len())),
+            Some((0, src.len())),
+            "{src}"
+        );
+    }
+    let e = eval_err(
+        &mut vm,
+        "(with-exception-handler (lambda (e) 0) (lambda () (raise 'boom)))",
+    );
+    assert!(e.to_string().contains("handler returned"));
+    assert_eq!(
+        show(
+            &mut vm,
+            "(call/cc (lambda (k) (with-exception-handler k (lambda () (error \"bad thing:\" 42)))))"
+        ),
+        "#<error bad thing: 42>"
+    );
+}
+
+#[test]
+fn handlers_and_raises() {
+    for (src, want) in [
+        (
+            "(with-exception-handler (lambda (e) 42) (lambda () (+ (raise-continuable 'oops) 23)))",
+            "65",
+        ),
+        (
+            "(with-exception-handler (lambda (e) (values 1 2)) \
+               (lambda () (call-with-values (lambda () (raise-continuable 'c)) list)))",
+            "(1 2)",
+        ),
+        // The handler runs with the outer handlers installed.
+        (
+            "(with-exception-handler (lambda (e) (list 'outer e)) \
+               (lambda () (with-exception-handler (lambda (e) (raise-continuable (list 'inner e))) \
+                 (lambda () (raise-continuable 'x)))))",
+            "(outer (inner x))",
+        ),
+        (
+            "(with-exception-handler (lambda (e) 0) (lambda () 'no-raise))",
+            "no-raise",
+        ),
+        (
+            "(call/cc (lambda (k) (with-exception-handler (lambda (e) (k (list 'caught e))) \
+               (lambda () (raise 'boom)))))",
+            "(caught boom)",
+        ),
+        // A handler that returns from a non-continuable raise is itself raised to the outer
+        // handler.
+        (
+            "(call/cc (lambda (k) (with-exception-handler (lambda (e) (k (list 'outer (error-object? e)))) \
+               (lambda () (with-exception-handler (lambda (e) 0) (lambda () (raise 'boom)))))))",
+            "(outer #t)",
+        ),
+        (
+            "(call/cc (lambda (k) (with-exception-handler \
+               (lambda (e) (k (list (error-object? e) (error-object-message e) (error-object-irritants e) \
+                                    (read-error? e) (file-error? e)))) \
+               (lambda () (error \"bad thing:\" 42 'foo)))))",
+            "(#t \"bad thing:\" (42 foo) #f #f)",
+        ),
+        (
+            "(list (error-object? 42) (read-error? 42) (file-error? 'x))",
+            "(#f #f #f)",
+        ),
+        // A handler that captures a continuation and is re-entered: the handler list is
+        // restored from the raise's own frame, so the second pass sees the same handlers.
+        (
+            "(define k #f) (define n 0) \
+             (define (run) \
+               (note (with-exception-handler \
+                       (lambda (e) (call/cc (lambda (c) (if (not k) (set! k c)))) (* e 2)) \
+                       (lambda () (+ 1 (raise-continuable 5))))) \
+               (set! n (+ n 1)) (if (< n 2) (k #f)) (reverse log)) \
+             (run)",
+            "(11 11)",
+        ),
+    ] {
+        let mut vm = vm();
+        eval(&mut vm, NOTE);
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
+}
+
+#[test]
+fn redefining_the_exception_procedures_does_not_reach_into_the_prelude() {
+    let mut vm = vm();
+    eval(&mut vm, "(define (raise . a) 'hijacked)");
+    eval(&mut vm, "(define (raise-continuable . a) 'hijacked)");
+    eval(&mut vm, "(define (with-exception-handler . a) 'hijacked)");
+    // `error` still reaches the prelude's own `raise`, not the program's.
+    assert_eq!(
+        eval_err(&mut vm, "(error \"bad thing:\" 42)").to_string(),
+        "bad thing: 42"
+    );
+}
+
+const CATCH: &str =
+    "(define (catch thunk) (call/cc (lambda (k) (with-exception-handler k thunk))))";
+
+#[test]
+fn error_objects_are_opaque_values() {
+    let mut vm = vm();
+    eval(&mut vm, CATCH);
+    // `equal?` and `eqv?` on error objects are identity: two raises of the same text are
+    // still two raises.
+    assert_eq!(
+        show(
+            &mut vm,
+            "(let ((a (catch (lambda () (error \"m\" 1)))) (b (catch (lambda () (error \"m\" 1))))) \
+               (list (eq? a a) (equal? a a) (equal? a b) (eqv? a b)))"
+        ),
+        "(#t #t #f #f)"
+    );
+    assert_eq!(
+        show(&mut vm, "(procedure? (catch (lambda () (error \"m\"))))"),
+        "#f"
+    );
+    // Arithmetic on one is a type error that names it.
+    assert_eq!(
+        vm_kind(&eval_err(
+            &mut vm,
+            "(+ 1 (catch (lambda () (error \"m\"))))"
+        )),
+        &VmErrorKind::WrongType {
+            op: "+",
+            expected: "a number",
+            got: "error object"
+        }
+    );
+    for accessor in ["error-object-message", "error-object-irritants"] {
+        let src = format!("({accessor} 42)");
+        let err = eval_err(&mut vm, &src);
+        let VmErrorKind::WrongType { op, expected, got } = vm_kind(&err) else {
+            panic!("{src}: not a type error")
+        };
+        assert_eq!(
+            (*op, *expected, *got),
+            (accessor, "an error object", "number")
+        );
+    }
+}
+
+#[test]
+fn an_error_object_prints_as_its_description_in_both_styles() {
+    let sink = Sink::default();
+    let mut vm = Vm::with_output(Box::new(sink.clone()));
+    eval(&mut vm, CATCH);
+    eval(
+        &mut vm,
+        "(define e (catch (lambda () (error \"quoted:\" \"str\" 'sym (list 1 \"in\")))))",
+    );
+    eval(&mut vm, "(display e)");
+    eval(&mut vm, "(write e)");
+    let want = "#<error quoted: \"str\" sym (1 \"in\")>";
+    assert_eq!(sink.text(), format!("{want}{want}"));
+    // The description nests: an error object among the irritants prints as itself.
+    assert_eq!(
+        show(&mut vm, "(catch (lambda () (error \"outer:\" e)))"),
+        format!("#<error outer: {want}>")
+    );
 }
