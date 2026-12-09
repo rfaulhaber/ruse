@@ -228,7 +228,7 @@ fn render(heap: &Heap, proto: &Proto, pc: usize, op: Op, insn: Insn) -> (String,
         Op::Return1 => (format!("r{a}"), String::new()),
         Op::Apply => (
             format!("r{a}, {b}"),
-            format!("{}, last spread", args_text(b)),
+            format!("{}, last spread, {}", args_text(b), results_text(0)),
         ),
 
         Op::Closure => {

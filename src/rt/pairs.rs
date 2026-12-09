@@ -4,7 +4,7 @@ use crate::gc::Heap;
 use crate::rt::wrong_type;
 use crate::value::Value;
 use crate::value::object::Pair;
-use crate::vm::error::VmError;
+use crate::vm::error::{VmError, VmErrorKind};
 
 /// `CAR`: the first component of a pair.
 pub fn car(heap: &Heap, v: Value) -> Result<Value, VmError> {
@@ -59,17 +59,32 @@ pub fn list(heap: &mut Heap, items: &[Value]) -> Value {
 }
 
 /// The elements of the proper list `v`, in order. `op` names the caller in the
-/// wrong-type refusal for an improper (or non-) list. Diverges on a cyclic list, like
-/// every M3/M4 list walk; cycle handling is an M9 conformance question.
+/// wrong-type refusal for an improper, cyclic or non-list.
 pub fn list_elements(heap: &Heap, op: &'static str, v: Value) -> Result<Vec<Value>, VmError> {
     let mut elems = Vec::new();
     let mut cur = v;
+    // Floyd's tortoise: it advances on every second step, so inside a cycle `cur` closes
+    // on it and they meet, bounding the walk of a cyclic list by a small multiple of its
+    // length rather than spinning (and growing `elems`) forever.
+    let mut slow = v;
     while !cur.is_null() {
         let Some(p) = heap.get::<Pair>(cur) else {
             return Err(wrong_type(heap, op, "a proper list", v));
         };
         elems.push(p.car);
         cur = p.cdr;
+        if elems.len() % 2 == 0 {
+            // `slow` trails `cur` through pairs already walked, so it is always a pair.
+            let Some(trailing) = heap.get::<Pair>(slow) else {
+                return Err(VmError::new(VmErrorKind::Internal {
+                    detail: "list walk's trailing pointer left the list".to_string(),
+                }));
+            };
+            slow = trailing.cdr;
+            if slow == cur {
+                return Err(wrong_type(heap, op, "a proper list", v));
+            }
+        }
     }
     Ok(elems)
 }
@@ -77,7 +92,6 @@ pub fn list_elements(heap: &Heap, op: &'static str, v: Value) -> Result<Vec<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vm::error::VmErrorKind;
 
     #[test]
     fn car_and_cdr_read_a_pair_and_refuse_everything_else() {
@@ -124,5 +138,42 @@ mod tests {
         }
         assert!(l.is_null());
         assert_eq!(list(&mut heap, &[]), Value::NIL);
+    }
+
+    #[test]
+    fn list_elements_walks_proper_lists_and_refuses_the_rest() {
+        let mut heap = Heap::new();
+        let items: Vec<Value> = (0..5).filter_map(Value::fixnum).collect();
+        let proper = list(&mut heap, &items);
+        assert_eq!(list_elements(&heap, "test", proper).unwrap(), items);
+        assert!(list_elements(&heap, "test", Value::NIL).unwrap().is_empty());
+
+        let wrong_type_of = |heap: &Heap, v| match list_elements(heap, "test", v) {
+            Err(e) => e.kind,
+            Ok(elems) => panic!("expected a refusal, walked {} elements", elems.len()),
+        };
+        let refused = |got| VmErrorKind::WrongType {
+            op: "test",
+            expected: "a proper list",
+            got,
+        };
+        let dotted = heap.cons(Value::TRUE, Value::FALSE);
+        assert_eq!(wrong_type_of(&heap, dotted), refused("pair"));
+        assert_eq!(wrong_type_of(&heap, Value::TRUE), refused("boolean"));
+
+        // A pair pointing at itself, and a list whose last pair points back at its
+        // second: both must be refused, not walked forever.
+        let selfish = heap.cons(Value::TRUE, Value::NIL);
+        set_cdr(&mut heap, selfish, selfish).unwrap();
+        assert_eq!(wrong_type_of(&heap, selfish), refused("pair"));
+
+        let looped = list(&mut heap, &items);
+        let second = cdr(&heap, looped).unwrap();
+        let mut last = looped;
+        for _ in 1..items.len() {
+            last = cdr(&heap, last).unwrap();
+        }
+        set_cdr(&mut heap, last, second).unwrap();
+        assert_eq!(wrong_type_of(&heap, looped), refused("pair"));
     }
 }

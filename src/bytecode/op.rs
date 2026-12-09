@@ -153,16 +153,24 @@ ops! {
 
     // -------------------------------------------------------------- calls and returns
     /// Call RA with `B-1` args from `R[A+1..=A+B-1]`; `C-1` results land at RA.
-    /// `B=0` forwards everything from `R[A+1]` to the frame top; `C=0` accepts all results.
+    /// `C=0` accepts all results: they land from RA upward and leave an open block ending
+    /// at the open top. `B=0` takes its arguments from the open block the immediately
+    /// preceding instruction left, from `R[A+1]` to the open top; the verifier enforces
+    /// that pairing.
     0x22 Call "CALL" Abc;
-    /// Proper tail call: replace the current frame. Same B convention as CALL; C unused.
+    /// Proper tail call: replace the current frame. Same B convention as CALL, including
+    /// the open block for `B=0`; C unused.
     0x23 TailCall "TAILCALL" Abc;
-    /// Return `B-1` values from `R[A..=A+B-2]`. `B=0` returns from RA to the frame top;
-    /// `B=1` returns zero values. C is unused.
+    /// Return `B-1` values from `R[A..=A+B-2]`. `B=0` returns the open block the
+    /// immediately preceding instruction left, from RA to the open top; `B=1` returns zero
+    /// values. C is unused.
     0x24 Return "RETURN" Abc;
     /// Return exactly RA. The common case, minus RETURN's count arithmetic.
     0x25 Return1 "RETURN1" Abc;
-    /// Like CALL, but the last argument register holds a list to spread. C is unused.
+    /// `APPLY A B` spreads the proper list in `R[A+B-1]` into registers from there upward
+    /// and leaves the open top after the last element; a `CALL` or `TAILCALL` with `B=0`
+    /// on the same `A` must follow. `B` is at least 2 (the callee, then the list), and
+    /// `B=0` is rejected. C is unused.
     0x26 Apply "APPLY" Abc;
 
     // -------------------------------------------------------------- closures and variables
@@ -192,7 +200,9 @@ ops! {
     /// `RA := (make-vector RB RC)` (length, fill).
     0x36 NewVec "NEWVEC" Abc;
     /// Call native function C with `B-1` args from `R[A+1..]`; result in RA. No bytecode
-    /// frame. The escape hatch for every procedure without a dedicated opcode.
+    /// frame. `B=0` takes its arguments from the open block the immediately preceding
+    /// instruction left, from `R[A+1]` to the open top. The escape hatch for every
+    /// procedure without a dedicated opcode.
     0x37 PrimCall "PRIMCALL" Abc;
 
     // -------------------------------------------------------------- first-class control

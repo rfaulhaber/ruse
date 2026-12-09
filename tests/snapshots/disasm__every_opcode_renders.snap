@@ -41,7 +41,7 @@ expression: "disassemble(&heap, &proto)"
 0033  RETURN      r0, 1                 ; no values
 0034  RETURN      r0, 3                 ; 2 values
 0035  RETURN1     r0
-0036  APPLY       r0, 3                 ; 2 args, last spread
+0036  APPLY       r0, 3                 ; 2 args, last spread, all results
 0037  CLOSURE     r0, p0                ; kid
 0038  GETUPVAL    r0, u1
 0039  SETUPVAL    r0, u1                ; u1 := r0

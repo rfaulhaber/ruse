@@ -7,8 +7,14 @@
 //!   itself is at most [`Proto::MAX_WINDOW`];
 //! - every constant, child-prototype and upvalue index is in bounds;
 //! - every static control transfer — `JMP`, `HANDLERPUSH`, and the skip of the comparison
-//!   family — lands on a real instruction, and never on an `EXTRAARG`;
+//!   family — lands on a real instruction, and never on an `EXTRAARG` or an open-block
+//!   consumer;
 //! - `LOADKX` and `EXTRAARG` occur only as an adjacent pair;
+//! - open blocks pair up: an instruction that leaves one (a `CALL` with `C=0`, any `APPLY`)
+//!   is immediately followed by one that takes it (a `CALL`, `TAILCALL` or `PRIMCALL` with
+//!   `B=0`, a `RETURN` with `B=0`), and the block starts no lower than the register the
+//!   consumer reads from, since the consumer takes everything from that register to the
+//!   block's end;
 //! - execution cannot fall off the end of the code: the last instruction is `RETURN`,
 //!   `RETURN1`, `TAILCALL` or `JMP`;
 //! - fields an opcode does not use are zero, so every instruction has exactly one encoding
@@ -24,13 +30,15 @@
 //!
 //! - `JMPIDX`'s target is a register value, invisible here. The VM must check at
 //!   execution time both that the computed target is in bounds *and* that it does not
-//!   land on an `EXTRAARG` — the runtime counterpart of the static transfer rule.
+//!   land on an `EXTRAARG` or an open-block consumer — the runtime counterpart of the
+//!   static transfer rule.
 //! - `GETGLOBAL`/`SETGLOBAL` key constants are index-checked only. Whether `K[Bx]` is
 //!   actually a symbol needs the heap, which this pass deliberately does not take; the
 //!   global-slot linker resolves the key at load time and must reject a non-symbol there.
 //! - `PRIMCALL`'s C indexes the native-function table, which is per-VM state this pass
 //!   never sees; the VM bounds-checks the index at execution time.
 
+use crate::bytecode::insn::Insn;
 use crate::bytecode::op::Op;
 use crate::bytecode::proto::{Proto, UpvalDesc};
 
@@ -98,6 +106,16 @@ pub enum VerifyErrorKind {
     OrphanExtraArg,
     #[error("APPLY with B=1 has no list argument to spread")]
     ApplyNeedsList,
+    #[error("APPLY with B=0 names no list register: B is the position of the list")]
+    ApplyOpenCount,
+    #[error("{mnemonic} leaves an open block that the next instruction does not consume")]
+    OpenBlockNotConsumed { mnemonic: &'static str },
+    #[error("{mnemonic} takes an open block, but the previous instruction does not leave one")]
+    OpenArgsWithoutProducer { mnemonic: &'static str },
+    #[error("the open block starts at r{producer}, below r{consumer} where its consumer reads")]
+    OpenBlockMisplaced { producer: u16, consumer: u16 },
+    #[error("control transfer lands on the open-block consumer at pc {target:04}")]
+    JumpOntoOpenConsumer { target: usize },
     #[error("the code is empty")]
     EmptyCode,
     #[error("span table has {spans} entries for {code} instructions (must be 0 or equal)")]
@@ -211,7 +229,8 @@ impl Site<'_> {
     }
 
     /// A static control transfer to `pc + 1 + offset` must land on a real instruction,
-    /// and not on an `EXTRAARG`.
+    /// and not on an `EXTRAARG` or an open-block consumer, which must be reached through
+    /// the producer right before it.
     fn transfer(&self, offset: i64) -> Result<(), VerifyError> {
         let len = self.proto.code.len();
         let target = self.pc as i64 + 1 + offset;
@@ -226,6 +245,9 @@ impl Site<'_> {
         }
         if self.proto.code[target].opcode() == Some(Op::ExtraArg) {
             return Err(self.fail(VerifyErrorKind::JumpOntoExtraArg { target }));
+        }
+        if consumer_start(self.proto.code[target]).is_some() {
+            return Err(self.fail(VerifyErrorKind::JumpOntoOpenConsumer { target }));
         }
         Ok(())
     }
@@ -247,6 +269,68 @@ impl Site<'_> {
             self.reg(u16::from(a) + u16::from(b) - 1)?;
         }
         Ok(())
+    }
+
+    /// The open-block pairing, as seen from `insn` at this pc: a consumer must directly
+    /// follow a producer whose block starts at or above the consumer's first operand, and
+    /// a producer must be directly followed by a consumer. Runs after `insn`'s own operand
+    /// checks, so an `APPLY` reaching here has a real list register, and the instruction
+    /// before it has already been verified.
+    fn open_block(&self, op: Op, insn: Insn) -> Result<(), VerifyError> {
+        let code = &self.proto.code;
+        if let Some(consumer) = consumer_start(insn) {
+            let producer = self
+                .pc
+                .checked_sub(1)
+                .and_then(|prev| producer_start(code[prev]));
+            match producer {
+                None => {
+                    return Err(self.fail(VerifyErrorKind::OpenArgsWithoutProducer {
+                        mnemonic: op.mnemonic(),
+                    }));
+                }
+                Some(producer) if producer < consumer => {
+                    return Err(
+                        self.fail(VerifyErrorKind::OpenBlockMisplaced { producer, consumer })
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+        if producer_start(insn).is_some()
+            && !code
+                .get(self.pc + 1)
+                .is_some_and(|&next| consumer_start(next).is_some())
+        {
+            return Err(self.fail(VerifyErrorKind::OpenBlockNotConsumed {
+                mnemonic: op.mnemonic(),
+            }));
+        }
+        Ok(())
+    }
+}
+
+/// The first register of the open block `insn` leaves, if it leaves one: a `CALL` with
+/// `C=0` delivers its results from `R[A]`, and an `APPLY` spreads its list, held in
+/// `R[A+B-1]`, from that register on.
+fn producer_start(insn: Insn) -> Option<u16> {
+    let (a, b) = (u16::from(insn.a()), u16::from(insn.b()));
+    match insn.opcode()? {
+        Op::Call if insn.c() == 0 => Some(a),
+        Op::Apply => (a + b).checked_sub(1),
+        _ => None,
+    }
+}
+
+/// The first register of the open block `insn` takes, if it takes one: the operands of a
+/// `CALL`, `TAILCALL` or `PRIMCALL` with `B=0` begin after the callee, and a `RETURN`
+/// with `B=0` returns from `R[A]`.
+fn consumer_start(insn: Insn) -> Option<u16> {
+    let a = u16::from(insn.a());
+    match insn.opcode()? {
+        Op::Call | Op::TailCall | Op::PrimCall if insn.b() == 0 => Some(a + 1),
+        Op::Return if insn.b() == 0 => Some(a),
+        _ => None,
     }
 }
 
@@ -461,6 +545,9 @@ fn verify_one(proto: &Proto, parent: Option<&Proto>, label: &str) -> Result<(), 
                 s.zero("C", rc.into())?;
             }
             Op::Apply => {
+                if b == 0 {
+                    return Err(s.fail(VerifyErrorKind::ApplyOpenCount));
+                }
                 if b == 1 {
                     return Err(s.fail(VerifyErrorKind::ApplyNeedsList));
                 }
@@ -542,6 +629,8 @@ fn verify_one(proto: &Proto, parent: Option<&Proto>, label: &str) -> Result<(), 
                 s.zero("C", rc.into())?;
             }
         }
+
+        s.open_block(op, insn)?;
     }
 
     // ---------------------------------------------------------------- termination
@@ -836,6 +925,112 @@ mod tests {
     fn apply_must_have_a_list_to_spread() {
         let p = proto(vec![Insn::iabc(Op::Apply, 0, 1, 0), ret1(0)]);
         assert_eq!(kind_of(&p), VerifyErrorKind::ApplyNeedsList);
+    }
+
+    /// A window-4 prototype: the open-block listings need room for a callee and a few values.
+    fn open_proto(code: Vec<Insn>) -> Proto {
+        let mut p = proto(code);
+        p.max_window = 4;
+        p
+    }
+
+    fn call(a: u8, b: u8, c: u8) -> Insn {
+        Insn::iabc(Op::Call, a, b, c)
+    }
+
+    fn tail_call(a: u8, b: u8) -> Insn {
+        Insn::iabc(Op::TailCall, a, b, 0)
+    }
+
+    #[test]
+    fn an_open_block_must_be_consumed_by_the_next_instruction() {
+        let p = open_proto(vec![call(0, 1, 0), ret1(0)]);
+        assert_eq!(
+            kind_of(&p),
+            VerifyErrorKind::OpenBlockNotConsumed {
+                mnemonic: Op::Call.mnemonic()
+            }
+        );
+        let p = open_proto(vec![Insn::iabc(Op::Apply, 0, 2, 0), ret1(0)]);
+        assert_eq!(
+            kind_of(&p),
+            VerifyErrorKind::OpenBlockNotConsumed {
+                mnemonic: Op::Apply.mnemonic()
+            }
+        );
+    }
+
+    #[test]
+    fn an_open_operand_needs_a_producer_right_before_it() {
+        let p = open_proto(vec![call(0, 0, 2), ret1(0)]);
+        assert_eq!(
+            kind_of(&p),
+            VerifyErrorKind::OpenArgsWithoutProducer {
+                mnemonic: Op::Call.mnemonic()
+            }
+        );
+        let p = open_proto(vec![Insn::iabc(Op::Return, 0, 0, 0)]);
+        assert_eq!(
+            kind_of(&p),
+            VerifyErrorKind::OpenArgsWithoutProducer {
+                mnemonic: Op::Return.mnemonic()
+            }
+        );
+    }
+
+    #[test]
+    fn an_open_block_may_not_start_below_its_consumers_operands() {
+        // The block begins at r0, but TAILCALL r1 reads its arguments from r2 upward.
+        let p = open_proto(vec![call(0, 1, 0), tail_call(1, 0)]);
+        assert_eq!(
+            kind_of(&p),
+            VerifyErrorKind::OpenBlockMisplaced {
+                producer: 0,
+                consumer: 2
+            }
+        );
+    }
+
+    #[test]
+    fn nothing_may_transfer_onto_an_open_consumer() {
+        // The jump skips the producer, so the consumer would read a block nobody left.
+        let p = open_proto(vec![
+            Insn::iasbx(Op::Jmp, 0, 1),
+            call(1, 1, 0),
+            tail_call(0, 0),
+        ]);
+        assert_eq!(
+            kind_of(&p),
+            VerifyErrorKind::JumpOntoOpenConsumer { target: 2 }
+        );
+        // A skip is a transfer too: its taken path lands two instructions on.
+        let p = open_proto(vec![
+            Insn::iabc(Op::Test, 0, 0, 0),
+            call(1, 1, 0),
+            tail_call(0, 0),
+        ]);
+        assert_eq!(
+            kind_of(&p),
+            VerifyErrorKind::JumpOntoOpenConsumer { target: 2 }
+        );
+    }
+
+    #[test]
+    fn apply_names_its_list_register_not_an_open_count() {
+        let p = open_proto(vec![Insn::iabc(Op::Apply, 0, 0, 0), tail_call(0, 0)]);
+        assert_eq!(kind_of(&p), VerifyErrorKind::ApplyOpenCount);
+    }
+
+    #[test]
+    fn well_formed_open_blocks_verify() {
+        // APPLY spreads from r1 and TAILCALL r0 reads from r1.
+        let p = open_proto(vec![Insn::iabc(Op::Apply, 0, 2, 0), tail_call(0, 0)]);
+        assert_eq!(verify(&p), Ok(()));
+        // One call's open results are the next call's arguments.
+        let p = open_proto(vec![call(1, 1, 0), call(0, 0, 2), ret1(0)]);
+        assert_eq!(verify(&p), Ok(()));
+        let p = open_proto(vec![call(0, 1, 0), Insn::iabc(Op::Return, 0, 0, 0)]);
+        assert_eq!(verify(&p), Ok(()));
     }
 
     #[test]

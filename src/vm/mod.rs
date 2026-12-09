@@ -41,7 +41,9 @@
 //! `Vm::deliver`, shaped by the `CALL`'s C operand. `C=0` leaves every result at `R[A]`
 //! upward and records one past the last in `VmState::open_top`, where the next
 //! instruction — a `CALL`, `TAILCALL`, `PRIMCALL` or `RETURN` with `B=0` — picks the
-//! block up as its operands. The root walk extends the top frame's range over an open
+//! block up as its operands. `APPLY` leaves a block the same way, spreading a list from
+//! the register that holds it, and the verifier proves every producer is directly
+//! followed by its consumer. The root walk extends the top frame's range over an open
 //! block, since one can outgrow the window and a safepoint sits between the two
 //! instructions.
 //!
@@ -593,7 +595,13 @@ impl Vm {
                 let v = self.reg(base + a);
                 return self.return_values(&[v]);
             }
-            Op::Apply => return unimplemented_op("argument spreading (APPLY)", "M9"),
+            Op::Apply => {
+                // The list's own register is where the spread starts, so its elements
+                // overwrite it; the block is written exactly as a `C=0` delivery writes one.
+                let first = base + a + b - 1;
+                let elems = rt::pairs::list_elements(&self.heap, "apply", self.reg(first))?;
+                self.deliver(&elems, first, 0)?;
+            }
 
             // ------------------------------------------------------ closures and variables
             Op::Closure => {
@@ -965,8 +973,9 @@ impl Vm {
     /// The rest list is consed *before* the window is sized (pure reads plus allocation,
     /// which never collects) and stored after, because with no extra arguments its
     /// register sits above the argument block and may not exist yet. Extra-argument
-    /// registers above a smaller callee window go stale, which is harmless: they sit
-    /// inside the caller's still-traced window and are never read again.
+    /// registers above a smaller callee window go stale, which is harmless: an open block
+    /// can run past the caller's window too, but they sit above every live window, which
+    /// the root walk never reads, and a later frame clears its window before using it.
     fn enter_window(&mut self, proto: &Proto, base: usize, nargs: usize) {
         if proto.has_rest {
             let nparams = usize::from(proto.nparams);
@@ -1569,6 +1578,10 @@ mod tests {
         assert!(vm.last_values().is_empty());
     }
 
+    /// Runs the dispatch loop over hand-built frames, bypassing `execute` and its
+    /// verifier: verified code cannot reach an open-ended operand with no block pending,
+    /// so this refusal is defense in depth for an unverified entry, and it still has to
+    /// name the offending instruction.
     #[test]
     fn an_open_operand_with_nothing_open_is_rejected_by_name() {
         let mut vm = quiet_vm();
@@ -1578,18 +1591,54 @@ mod tests {
             Insn::iabc(Op::PrimCall, 0, 0, 0),
             Insn::iabc(Op::Return, 0, 0, 0),
         ] {
-            let proto = Rc::new(Proto {
-                code: vec![insn, Insn::iabc(Op::Return1, 0, 0, 0)],
-                max_window: 1,
-                ..Proto::default()
+            vm.state.regs = vec![Value::UNDEFINED];
+            vm.state.frames.push(Frame {
+                proto: Rc::new(Proto {
+                    code: vec![insn, Insn::iabc(Op::Return1, 0, 0, 0)],
+                    max_window: 1,
+                    ..Proto::default()
+                }),
+                closure: Value::UNDEFINED,
+                base: 0,
+                pc: 0,
+                ret_base: 0,
+                nresults: 2,
             });
-            let err = vm.execute(proto).unwrap_err();
+            let err = vm.run().unwrap_err();
+            vm.state.frames.clear();
+            vm.state.regs.clear();
             let VmErrorKind::Rejected { message } = err.kind else {
                 panic!("expected a rejection, got {err}");
             };
             let mnemonic = insn.opcode().unwrap().mnemonic();
             assert!(message.starts_with(mnemonic), "{message}");
         }
+    }
+
+    #[test]
+    fn execute_refuses_an_open_operand_with_no_producer_at_load() {
+        let proto = Rc::new(Proto {
+            code: vec![
+                Insn::iabc(Op::Call, 0, 0, 1),
+                Insn::iabc(Op::Return1, 0, 0, 0),
+            ],
+            max_window: 1,
+            ..Proto::default()
+        });
+        let verdict = verify(&proto).unwrap_err();
+        assert_eq!(
+            verdict.kind,
+            crate::bytecode::VerifyErrorKind::OpenArgsWithoutProducer {
+                mnemonic: Op::Call.mnemonic()
+            }
+        );
+        let err = quiet_vm().execute(proto).unwrap_err();
+        assert_eq!(
+            err.kind,
+            VmErrorKind::Rejected {
+                message: verdict.to_string()
+            }
+        );
     }
 
     #[test]
@@ -1651,6 +1700,145 @@ mod tests {
         let pairs = collect_over_six_registers(&mut vm, None);
         assert!(pairs[..2].iter().all(|&p| vm.heap().contains(p)));
         assert!(pairs[2..].iter().all(|&p| !vm.heap().contains(p)));
+    }
+
+    /// `LOADK r0 k0; LOADK r1 k1; APPLY 0 2 0`, then `rest`, in a chunk of `window`
+    /// registers: the list `k1` spread into an open block for `rest` to consume, with
+    /// `k0` as the callee at r0.
+    fn apply_over(callee: Value, list: Value, window: u8, rest: &[Insn]) -> Rc<Proto> {
+        let mut code = vec![
+            Insn::iabx(Op::LoadK, 0, 0),
+            Insn::iabx(Op::LoadK, 1, 1),
+            Insn::iabc(Op::Apply, 0, 2, 0),
+        ];
+        code.extend_from_slice(rest);
+        Rc::new(Proto {
+            code,
+            consts: vec![callee, list],
+            max_window: window,
+            ..Proto::default()
+        })
+    }
+
+    fn fixnum_list(vm: &mut Vm, items: &[i64]) -> Value {
+        let items: Vec<Value> = items.iter().filter_map(|&n| Value::fixnum(n)).collect();
+        rt::pairs::list(&mut vm.heap, &items)
+    }
+
+    #[test]
+    fn apply_spreads_a_list_into_an_open_block() {
+        let mut vm = quiet_vm();
+        let plus = vm.global("+").unwrap();
+        let call_then_return = [
+            Insn::iabc(Op::Call, 0, 0, 2),
+            Insn::iabc(Op::Return1, 0, 0, 0),
+        ];
+        let run = |vm: &mut Vm, list: Value, window: u8| {
+            vm.execute(apply_over(plus, list, window, &call_then_return))
+        };
+
+        let list = fixnum_list(&mut vm, &[1, 2, 3]);
+        assert_eq!(run(&mut vm, list, 2).unwrap().as_fixnum(), Some(6));
+
+        let improper = vm
+            .heap
+            .cons(Value::fixnum(1).unwrap(), Value::fixnum(2).unwrap());
+        let e = run(&mut vm, improper, 2).unwrap_err();
+        assert!(
+            matches!(e.kind, VmErrorKind::WrongType { op: "apply", .. }),
+            "{e}"
+        );
+
+        // A cyclic list is as improper as a dotted one, and must return rather than spin.
+        let tail = vm.heap.cons(Value::fixnum(2).unwrap(), Value::NIL);
+        let cyclic = vm.heap.cons(Value::fixnum(1).unwrap(), tail);
+        rt::pairs::set_cdr(&mut vm.heap, tail, cyclic).unwrap();
+        let e = run(&mut vm, cyclic, 2).unwrap_err();
+        assert!(
+            matches!(e.kind, VmErrorKind::WrongType { op: "apply", .. }),
+            "{e}"
+        );
+
+        // A block of a thousand values in a window of two registers.
+        let long = fixnum_list(&mut vm, &[1; 1000]);
+        assert_eq!(run(&mut vm, long, 2).unwrap().as_fixnum(), Some(1000));
+    }
+
+    #[test]
+    fn a_closure_takes_an_open_block_through_call_and_tailcall() {
+        let mut vm = quiet_vm();
+        eval(&mut vm, "(define (sum3 a b c) (+ a b c))");
+        let sum3 = vm.global("sum3").unwrap();
+        let list = fixnum_list(&mut vm, &[1, 2, 3]);
+
+        let via_call = [
+            Insn::iabc(Op::Call, 0, 0, 2),
+            Insn::iabc(Op::Return1, 0, 0, 0),
+        ];
+        let v = vm.execute(apply_over(sum3, list, 2, &via_call)).unwrap();
+        assert_eq!(v.as_fixnum(), Some(6));
+
+        let via_tailcall = [Insn::iabc(Op::TailCall, 0, 0, 0)];
+        let v = vm
+            .execute(apply_over(sum3, list, 2, &via_tailcall))
+            .unwrap();
+        assert_eq!(v.as_fixnum(), Some(6));
+    }
+
+    #[test]
+    fn a_rest_parameter_collects_a_block_longer_than_its_window() {
+        let mut vm = quiet_vm();
+        // `(lambda (a . rest) (values a rest))` in a window of two registers.
+        let split = Rc::new(Proto {
+            code: vec![Insn::iabc(Op::Return, 0, 3, 0)],
+            nparams: 1,
+            has_rest: true,
+            max_window: 2,
+            ..Proto::default()
+        });
+        let list = fixnum_list(&mut vm, &[1, 2, 3, 4, 5, 6]);
+        // The block runs from r1 to r6, past the callee's window and the chunk's alike.
+        let chunk = Rc::new(Proto {
+            code: vec![
+                Insn::iabx(Op::Closure, 0, 0),
+                Insn::iabx(Op::LoadK, 1, 0),
+                Insn::iabc(Op::Apply, 0, 2, 0),
+                Insn::iabc(Op::Call, 0, 0, 3),
+                Insn::iabc(Op::Return, 0, 3, 0),
+            ],
+            consts: vec![list],
+            protos: vec![split],
+            max_window: 2,
+            ..Proto::default()
+        });
+        let v = vm.execute(chunk).unwrap();
+        assert_eq!(v.as_fixnum(), Some(1));
+        let [_, rest] = vm.last_values() else {
+            panic!("expected two values, got {}", vm.last_values().len());
+        };
+        assert_eq!(written(&vm, *rest), "(2 3 4 5 6)");
+    }
+
+    #[test]
+    fn primcall_takes_an_open_block() {
+        let mut vm = quiet_vm();
+        let Some((index, _)) = vm.prims.lookup("list") else {
+            panic!("list is a core primitive");
+        };
+        let index = u8::try_from(index).unwrap();
+        let list = fixnum_list(&mut vm, &[7, 8, 9]);
+        // PRIMCALL names its native by index and ignores r0, so the callee is a filler.
+        let proto = apply_over(
+            Value::NIL,
+            list,
+            2,
+            &[
+                Insn::iabc(Op::PrimCall, 0, 0, index),
+                Insn::iabc(Op::Return1, 0, 0, 0),
+            ],
+        );
+        let v = vm.execute(proto).unwrap();
+        assert_eq!(written(&vm, v), "(7 8 9)");
     }
 
     #[test]
