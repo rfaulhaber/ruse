@@ -70,7 +70,37 @@ pub(crate) enum Ir {
         body: Vec<Ir>,
         span: Span,
     },
+    /// A prelude intrinsic. Only prelude-mode lowering produces one.
+    Intrinsic {
+        op: Intrinsic,
+        args: Vec<Ir>,
+        span: Span,
+    },
 }
+
+/// The forms only the prelude may write: each compiles to an opcode, or to a call shape
+/// ordinary application cannot express (a consumer reading the producer's open block).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Intrinsic {
+    Capture,
+    WindPush,
+    WindPop,
+    HandlerPush,
+    HandlerPop,
+    CallWithValues,
+    Apply,
+}
+
+/// Each intrinsic's spelling in the prelude and its operand count.
+const INTRINSICS: &[(&str, Intrinsic, usize)] = &[
+    ("%capture", Intrinsic::Capture, 0),
+    ("%wind-push", Intrinsic::WindPush, 2),
+    ("%wind-pop", Intrinsic::WindPop, 0),
+    ("%handler-push", Intrinsic::HandlerPush, 1),
+    ("%handler-pop", Intrinsic::HandlerPop, 0),
+    ("%call-with-values", Intrinsic::CallWithValues, 2),
+    ("%apply", Intrinsic::Apply, 2),
+];
 
 pub(crate) struct IrLambda {
     /// The defined name, when `define` sugar supplied one; prototypes carry it for
@@ -94,7 +124,8 @@ impl Ir {
             | Ir::Set { span, .. }
             | Ir::Begin { span, .. }
             | Ir::Let { span, .. }
-            | Ir::LetRec { span, .. } => *span,
+            | Ir::LetRec { span, .. }
+            | Ir::Intrinsic { span, .. } => *span,
             Ir::Lambda(l) => l.span,
         }
     }
@@ -111,9 +142,14 @@ fn unsupported_milestone(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Lower one top-level form.
-pub(crate) fn lower_toplevel(expr: &Expr) -> Result<Ir, CompileError> {
-    Lowerer::default().form(expr, true)
+/// Lower one top-level form. `prelude` is set only for the boot prelude, where the
+/// [`Intrinsic`] heads are recognized.
+pub(crate) fn lower_toplevel(expr: &Expr, prelude: bool) -> Result<Ir, CompileError> {
+    Lowerer {
+        prelude,
+        ..Lowerer::default()
+    }
+    .form(expr, true)
 }
 
 /// How one internal definition binds, before its value is lowered.
@@ -144,6 +180,8 @@ struct Lowerer {
     /// Counter for compiler-introduced temporaries. Their names start with a space,
     /// which no readable identifier can, so they can never capture user code.
     tmp: usize,
+    /// Whether this is the boot prelude, the only source that may use the intrinsics.
+    prelude: bool,
 }
 
 impl Lowerer {
@@ -249,6 +287,12 @@ impl Lowerer {
                     });
                 }
                 other => {
+                    if self.prelude
+                        && let Some(&(form, op, arity)) =
+                            INTRINSICS.iter().find(|(spelling, ..)| *spelling == other)
+                    {
+                        return self.intrinsic(form, op, arity, &elems[1..], span);
+                    }
                     if let Some(milestone) = unsupported_milestone(other) {
                         return Err(CompileError::Unsupported {
                             form: other.to_string(),
@@ -266,6 +310,28 @@ impl Lowerer {
             .map(|arg| self.form(arg, false))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Ir::Call { head, args, span })
+    }
+
+    fn intrinsic(
+        &mut self,
+        form: &'static str,
+        op: Intrinsic,
+        arity: usize,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Ir, CompileError> {
+        if args.len() != arity {
+            return Err(CompileError::BadSyntax {
+                form,
+                detail: format!("expected {arity} parts, got {}", args.len()),
+                span: ss(span),
+            });
+        }
+        Ok(Ir::Intrinsic {
+            op,
+            args: self.sequence(args)?,
+            span,
+        })
     }
 
     fn quote(&mut self, elems: &[Expr], span: Span) -> Result<Ir, CompileError> {

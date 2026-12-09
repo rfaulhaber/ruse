@@ -15,6 +15,18 @@ use std::collections::HashMap;
 use crate::gc::Tracer;
 use crate::value::Value;
 
+/// The reserved global a prelude definition or reference uses for `name`: the name behind
+/// one space, which no reader token can produce. Prelude code reaches every global through
+/// its alias, so a user redefinition of the public name cannot change what the prelude
+/// does. A name already spelled with a leading space is its own alias.
+pub(crate) fn alias(name: &str) -> String {
+    if name.starts_with(' ') {
+        name.to_string()
+    } else {
+        format!(" {name}")
+    }
+}
+
 /// One binding: its current value, its name (a symbol, for diagnostics), and whether it is
 /// still the pristine definition the runtime installed at boot.
 struct Slot {
@@ -158,6 +170,13 @@ mod tests {
             "a redefined builtin must stop being inlined"
         );
         assert_eq!(globals.lookup_value(plus), Some(Value::FALSE));
+    }
+
+    #[test]
+    fn an_alias_is_the_name_behind_exactly_one_space() {
+        assert_eq!(alias("car"), " car");
+        assert_eq!(alias(" car"), " car");
+        assert_eq!(alias("%winds"), " %winds");
     }
 
     #[test]

@@ -32,24 +32,27 @@ use crate::rt::prims::PrimTable;
 use crate::span::Span;
 use crate::value::Value;
 use crate::value::layout::HeapTag;
-use crate::vm::globals::Globals;
+use crate::vm::globals::{Globals, alias};
 
-use super::ir::{Ir, IrLambda, lower_toplevel};
+use super::ir::{Intrinsic, Ir, IrLambda, lower_toplevel};
 use super::{CompileError, ss};
 
-/// Compile one top-level form into a verified-shape chunk prototype.
+/// Compile one top-level form into a verified-shape chunk prototype. `prelude` selects
+/// prelude mode (see [`super::compile_prelude`]).
 pub(crate) fn compile_expr(
     heap: &mut Heap,
     globals: &Globals,
     prims: &PrimTable,
     expr: &Expr,
+    prelude: bool,
 ) -> Result<Rc<Proto>, CompileError> {
-    let ir = lower_toplevel(expr)?;
+    let ir = lower_toplevel(expr, prelude)?;
     let mut c = Compiler {
         heap,
         globals,
         prims,
         funcs: vec![Func::default()],
+        prelude,
     };
     let dst = c.alloc(expr.span())?;
     let terminated = c.tail_value(&ir, dst, Mode::Tail)?;
@@ -62,7 +65,7 @@ pub(crate) fn compile_expr(
             detail: "the chunk function vanished during compilation".to_string(),
         });
     };
-    Ok(Rc::new(f.into_proto()))
+    Ok(Rc::new(f.into_proto(prelude)))
 }
 
 /// What the context does with an expression's value.
@@ -138,7 +141,9 @@ struct Func {
 }
 
 impl Func {
-    fn into_proto(self) -> Proto {
+    /// The finished prototype. A prelude prototype carries no span table, so a fault in
+    /// it is attributed to the user's call rather than to prelude text.
+    fn into_proto(self, prelude: bool) -> Proto {
         Proto {
             name: self.name,
             code: self.code,
@@ -149,7 +154,7 @@ impl Func {
             has_rest: self.has_rest,
             // A function that allocated nothing still owns r0 for its result.
             max_window: self.max_window.max(1),
-            spans: self.spans,
+            spans: if prelude { Vec::new() } else { self.spans },
         }
     }
 
@@ -178,6 +183,9 @@ struct Compiler<'a> {
     prims: &'a PrimTable,
     /// The chain of functions being compiled, innermost last.
     funcs: Vec<Func>,
+    /// Whether this is the boot prelude: globals go through their reserved alias,
+    /// definitions bind it too, and prototypes carry no spans.
+    prelude: bool,
 }
 
 impl Compiler<'_> {
@@ -416,7 +424,16 @@ impl Compiler<'_> {
 
     // ------------------------------------------------------------ globals
 
+    /// The constant-pool key of the global `name`: its reserved alias in prelude mode.
     fn global_key(&mut self, name: &str, span: Span) -> Result<u16, CompileError> {
+        if self.prelude {
+            self.symbol_key(&alias(name), span)
+        } else {
+            self.symbol_key(name, span)
+        }
+    }
+
+    fn symbol_key(&mut self, name: &str, span: Span) -> Result<u16, CompileError> {
         let sym = self.heap.symbol(name);
         let k = self.konst(sym)?;
         u16::try_from(k).map_err(|_| CompileError::TooMany {
@@ -504,6 +521,11 @@ impl Compiler<'_> {
                 let tv = self.alloc(*span)?;
                 self.expr(value, tv, Mode::Value)?;
                 self.emit_set_global(name, tv, *span)?;
+                // A `%` name is private to the prelude, so it has no public binding.
+                if self.prelude && !name.starts_with('%') {
+                    let k = self.symbol_key(name, *span)?;
+                    self.emit(Insn::iabx(Op::SetGlobal, tv, k), *span);
+                }
                 self.free_to(m);
                 self.emit_load_value(Value::UNSPECIFIED, dst, *span)?;
                 Ok(false)
@@ -544,6 +566,7 @@ impl Compiler<'_> {
                 span,
             } => self.if_form(cond, then, els.as_deref(), dst, mode, *span),
             Ir::Call { head, args, span } => self.call(head, args, dst, mode, *span),
+            Ir::Intrinsic { op, args, span } => self.intrinsic(*op, args, dst, mode, *span),
         }
     }
 
@@ -823,7 +846,7 @@ impl Compiler<'_> {
                 detail: "lambda function state vanished".to_string(),
             });
         };
-        let proto = Rc::new(f.into_proto());
+        let proto = Rc::new(f.into_proto(self.prelude));
         let parent = self.func();
         let Ok(index) = u16::try_from(parent.protos.len()) else {
             return Err(CompileError::TooMany {
@@ -886,6 +909,111 @@ impl Compiler<'_> {
                 self.emit(Insn::iabc(Op::Call, rf, b, 2), span);
                 if dst != rf {
                     self.emit(Insn::iabc(Op::Move, dst, rf, 0), span);
+                }
+            }
+        }
+        self.free_to(m);
+        Ok(false)
+    }
+
+    /// A prelude intrinsic. Lowering has checked the operand count.
+    fn intrinsic(
+        &mut self,
+        op: Intrinsic,
+        args: &[Ir],
+        dst: u8,
+        mode: Mode,
+        span: Span,
+    ) -> Result<bool, CompileError> {
+        match (op, args) {
+            (Intrinsic::CallWithValues, [producer, consumer]) => {
+                return self.open_call(
+                    consumer,
+                    producer,
+                    |r| Insn::iabc(Op::Call, r + 1, 1, 0),
+                    dst,
+                    mode,
+                    span,
+                );
+            }
+            (Intrinsic::Apply, [f, list]) => {
+                return self.open_call(
+                    f,
+                    list,
+                    |r| Insn::iabc(Op::Apply, r, 2, 0),
+                    dst,
+                    mode,
+                    span,
+                );
+            }
+            (Intrinsic::Capture, []) => {
+                self.emit(Insn::iabc(Op::CaptureCc, dst, 0, 0), span);
+            }
+            (Intrinsic::WindPush, [before, after]) => {
+                let m = self.mark();
+                let rb = self.operand(before)?;
+                let ra = self.operand(after)?;
+                self.emit(Insn::iabc(Op::WindPush, rb, ra, 0), span);
+                self.free_to(m);
+                self.emit_load_value(Value::UNSPECIFIED, dst, span)?;
+            }
+            (Intrinsic::WindPop, []) => {
+                self.emit(Insn::iabc(Op::WindPop, 0, 0, 0), span);
+                self.emit_load_value(Value::UNSPECIFIED, dst, span)?;
+            }
+            (Intrinsic::HandlerPush, [handler]) => {
+                let m = self.mark();
+                let rh = self.operand(handler)?;
+                self.emit(Insn::iasbx(Op::HandlerPush, rh, 0), span);
+                self.free_to(m);
+                self.emit_load_value(Value::UNSPECIFIED, dst, span)?;
+            }
+            (Intrinsic::HandlerPop, []) => {
+                self.emit(Insn::iabc(Op::HandlerPop, 0, 0, 0), span);
+                self.emit_load_value(Value::UNSPECIFIED, dst, span)?;
+            }
+            _ => {
+                return Err(CompileError::Internal {
+                    detail: format!(
+                        "intrinsic {op:?} reached codegen with {} operands",
+                        args.len()
+                    ),
+                });
+            }
+        }
+        Ok(false)
+    }
+
+    /// A call that takes its arguments from the open block `produce` leaves, which starts
+    /// at the register after the callee's. `callee` goes in `r`, `operand` in `r + 1`, and
+    /// `produce(r)` is the instruction that turns them into the block; the consumer
+    /// follows it immediately, as the verifier requires.
+    fn open_call(
+        &mut self,
+        callee: &Ir,
+        operand: &Ir,
+        produce: fn(u8) -> Insn,
+        dst: u8,
+        mode: Mode,
+        span: Span,
+    ) -> Result<bool, CompileError> {
+        let m = self.mark();
+        let r = self.alloc(span)?;
+        let r1 = self.alloc(span)?;
+        self.expr(callee, r, Mode::Value)?;
+        self.expr(operand, r1, Mode::Value)?;
+        self.emit(produce(r), span);
+        match mode {
+            Mode::Tail => {
+                self.emit(Insn::iabc(Op::TailCall, r, 0, 0), span);
+                self.free_to(m);
+                return Ok(true);
+            }
+            Mode::Effect => self.emit(Insn::iabc(Op::Call, r, 0, 1), span),
+            Mode::Value => {
+                self.emit(Insn::iabc(Op::Call, r, 0, 2), span);
+                if dst != r {
+                    self.emit(Insn::iabc(Op::Move, dst, r, 0), span);
                 }
             }
         }

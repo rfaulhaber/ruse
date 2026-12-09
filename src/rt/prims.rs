@@ -23,7 +23,7 @@ use crate::rt::write::Style;
 use crate::value::Value;
 use crate::value::layout::HeapTag;
 use crate::vm::error::{VmError, VmErrorKind};
-use crate::vm::globals::Globals;
+use crate::vm::globals::{Globals, alias};
 
 /// What a native runs against: the heap, the VM's output sink, and the global table.
 pub struct NativeCtx<'a> {
@@ -111,7 +111,8 @@ impl PrimTable {
     }
 }
 
-/// Install the primitive set: register each native and bind it as a pristine global.
+/// Install the primitive set: register each native and bind it as a pristine global, under
+/// its reserved alias for the prelude and under its public name for everyone else.
 pub fn install(prims: &mut PrimTable, heap: &mut Heap, globals: &mut Globals) {
     let defs: &[(&str, usize, Option<usize>, NativeFn)] = &[
         ("+", 0, None, n_add),
@@ -173,8 +174,13 @@ pub fn install(prims: &mut PrimTable, heap: &mut Heap, globals: &mut Globals) {
             func,
         });
         let proc = heap.native_proc(name, index);
-        let sym = heap.symbol(name);
-        globals.define_builtin(sym, proc);
+        let reserved = heap.symbol(&alias(name));
+        globals.define_builtin(reserved, proc);
+        // A `%` name is private to the prelude and has only its alias.
+        if !name.starts_with('%') {
+            let sym = heap.symbol(name);
+            globals.define_builtin(sym, proc);
+        }
     }
 }
 

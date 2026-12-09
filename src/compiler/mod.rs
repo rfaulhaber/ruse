@@ -2,8 +2,9 @@
 //!
 //! Two passes, per decision C: [`ir`] lowers the reader's tree into a typed Core IR
 //! (owning syntax — special forms, arities, keyword shadowing), and [`emit`] walks the
-//! IR with a destination-register + tail-flag descent over a Lua-style `Func` register
-//! allocator. There is no CPS and no ANF; the IR is the only intermediate form.
+//! IR with a destination-register + mode descent (what the context does with the value:
+//! keep it, discard it, or return it) over a Lua-style `Func` register allocator. There is
+//! no CPS and no ANF; the IR is the only intermediate form.
 //!
 //! Compilation allocates — quoted data and global-name symbols become heap values in the
 //! constant pool — but never collects: the heap only collects at the VM's safepoints, so
@@ -44,7 +45,21 @@ pub fn compile(
     prims: &PrimTable,
     expr: &Expr,
 ) -> Result<Rc<Proto>, CompileError> {
-    emit::compile_expr(heap, globals, prims, expr)
+    emit::compile_expr(heap, globals, prims, expr, false)
+}
+
+/// Compile one form of the boot prelude. Prelude mode adds the `%` intrinsics, routes
+/// every global definition and reference through its reserved alias
+/// ([`alias`](crate::vm::globals::alias)) so user redefinitions cannot reach the prelude's
+/// own calls, and drops the span table so a diagnostic never points into prelude text.
+/// Primitive inlining still keys on the public name.
+pub(crate) fn compile_prelude(
+    heap: &mut Heap,
+    globals: &Globals,
+    prims: &PrimTable,
+    expr: &Expr,
+) -> Result<Rc<Proto>, CompileError> {
+    emit::compile_expr(heap, globals, prims, expr, true)
 }
 
 /// Why a form did not compile.

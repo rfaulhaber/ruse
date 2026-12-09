@@ -9,7 +9,7 @@
 mod support;
 use support::*;
 
-use ruse::{Vm, VmErrorKind};
+use ruse::{RuseError, Vm, VmErrorKind};
 
 fn fixnums(vm: &Vm) -> Vec<i64> {
     vm.last_values()
@@ -94,7 +94,81 @@ fn effect_position_accepts_any_number_of_values() {
         ("((lambda () (values) 'ok))", "ok"),
         ("((lambda (p) (if p (values 1 2) (values)) 'ok) #t)", "ok"),
         ("((lambda () (let ((x 1)) (values x x)) 'ok))", "ok"),
+        ("((lambda () (define x 1) (values x x) 'ok))", "ok"),
     ] {
         assert_eq!(show(&mut vm, src), want, "{src}");
     }
+}
+
+#[test]
+fn call_with_values_and_apply() {
+    let mut vm = vm();
+    for (src, want) in [
+        ("(call-with-values (lambda () (values 1 2)) +)", "3"),
+        ("(call-with-values * -)", "-1"),
+        ("(call-with-values (lambda () (values)) list)", "()"),
+        ("(apply + '())", "0"),
+        ("(apply + 1 2 '(3 4))", "10"),
+        ("(apply apply (list + (list 1 2)))", "3"),
+    ] {
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
+}
+
+#[test]
+fn apply_and_call_with_values_call_in_tail_position() {
+    let mut vm = vm();
+    vm.set_frame_limit(50);
+    eval(
+        &mut vm,
+        "(define (a n) (if (= n 0) 'done (apply a (list (- n 1)))))",
+    );
+    eval(
+        &mut vm,
+        "(define (c n) (if (= n 0) 'done (call-with-values (lambda () (- n 1)) c)))",
+    );
+    assert_eq!(show(&mut vm, "(a 100000)"), "done");
+    assert_eq!(show(&mut vm, "(c 100000)"), "done");
+}
+
+#[test]
+fn redefining_a_public_name_does_not_reach_into_the_prelude() {
+    let mut vm = vm();
+    eval(&mut vm, "(define (values . a) 'hijacked)");
+    eval(&mut vm, "(define (apply . a) 'hijacked)");
+    assert_eq!(
+        show(&mut vm, "(call-with-values (lambda () 5) list)"),
+        "(5)"
+    );
+}
+
+#[test]
+fn an_error_inside_the_prelude_points_at_the_users_call() {
+    let mut vm = vm();
+    let src = "(apply car '(1 2))";
+    let RuseError::Vm(e) = eval_err(&mut vm, src) else {
+        panic!("not a VM error")
+    };
+    assert!(matches!(&e.kind, VmErrorKind::WrongArity { name, got: 2, .. } if name == "car"));
+    let span = e.span.unwrap();
+    assert_eq!((span.offset(), span.len()), (0, src.len()));
+    assert!(matches!(
+        vm_kind(&eval_err(&mut vm, "(apply + 1)")),
+        VmErrorKind::WrongType { op: "apply", .. }
+    ));
+}
+
+#[test]
+fn an_error_in_a_non_tail_prelude_call_points_at_that_call() {
+    let mut vm = vm();
+    let src = "(+ 1 (apply car '(1 2)))";
+    let RuseError::Vm(e) = eval_err(&mut vm, src) else {
+        panic!("not a VM error")
+    };
+    assert!(matches!(&e.kind, VmErrorKind::WrongArity { name, got: 2, .. } if name == "car"));
+    let span = e.span.unwrap();
+    assert_eq!(
+        &src[span.offset()..span.offset() + span.len()],
+        "(apply car '(1 2))"
+    );
 }

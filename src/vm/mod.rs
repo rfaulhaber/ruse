@@ -95,6 +95,11 @@ pub(crate) struct Frame {
     ret_base: usize,
     /// The `CALL`'s C operand, which [`Vm::deliver`] interprets.
     nresults: u8,
+    /// The user call this frame runs on behalf of, when its prototype has no span table
+    /// (a prelude procedure). A top-level call is a tail call, so the calling frame is
+    /// usually gone by the time a prelude procedure faults; the tail call that reuses it
+    /// leaves the call's span here. See [`Vm::attribution_span`].
+    site: Option<Span>,
 }
 
 /// Everything the VM owns besides the heap: the register file, frame stack and globals.
@@ -162,6 +167,8 @@ pub struct Vm {
     prims: PrimTable,
     out: Box<dyn Write>,
     frame_limit: usize,
+    /// Why the boot prelude failed to load; `None` on a healthy VM.
+    boot_error: Option<String>,
 }
 
 impl Default for Vm {
@@ -182,7 +189,7 @@ impl Vm {
         let mut globals = Globals::default();
         let mut prims = PrimTable::default();
         rt::prims::install(&mut prims, &mut heap, &mut globals);
-        Self {
+        let mut vm = Self {
             heap,
             state: VmState {
                 regs: Vec::new(),
@@ -196,7 +203,28 @@ impl Vm {
             prims,
             out,
             frame_limit: DEFAULT_FRAME_LIMIT,
+            boot_error: None,
+        };
+        vm.load_prelude();
+        vm
+    }
+
+    /// Why the boot prelude failed to load, if it did. A VM whose prelude failed refuses
+    /// every evaluation, so a healthy one reports `None`.
+    pub fn boot_error(&self) -> Option<&str> {
+        self.boot_error.as_deref()
+    }
+
+    /// Compile and run `src/prelude.scm`, the Scheme half of the runtime, in prelude mode.
+    /// A failure is a ruse bug rather than a user error, so it is recorded for
+    /// [`Vm::execute`] to report instead of returned from a constructor with no error
+    /// channel.
+    fn load_prelude(&mut self) {
+        if let Err(e) = self.eval_prelude_str(include_str!("../prelude.scm")) {
+            self.boot_error = Some(e.to_string());
         }
+        // The prelude's results are not the embedder's: a new VM has no last values.
+        self.state.last_results.clear();
     }
 
     /// The heap values live in. Compilation allocates constants here.
@@ -327,6 +355,24 @@ impl Vm {
         Ok(self.execute(proto)?)
     }
 
+    /// Read → compile in prelude mode → run every form in `src`: how the boot prelude, and
+    /// a test of prelude mode, gets its definitions into the private namespace.
+    pub(crate) fn eval_prelude_str(&mut self, src: &str) -> Result<Value, error::RuseError> {
+        let exprs = crate::parser::Parser::parse_from_str(src)?;
+        let mut last = Value::UNSPECIFIED;
+        for expr in &exprs {
+            // Compile and execute back to back, as `eval_expr` does.
+            let proto = crate::compiler::compile_prelude(
+                &mut self.heap,
+                &self.state.globals,
+                &self.prims,
+                expr,
+            )?;
+            last = self.execute(proto)?;
+        }
+        Ok(last)
+    }
+
     /// Compile one form against the current globals without running it. What the
     /// disassembler and the compiler's snapshot tests look at.
     ///
@@ -350,12 +396,19 @@ impl Vm {
 
     /// Verify `proto`, then run it as a top-level chunk and return its value: the first
     /// of the values the chunk returned, or the unspecified value when it returned none.
-    /// [`Vm::last_values`] has all of them.
+    /// [`Vm::last_values`] has all of them. A VM whose prelude failed to load
+    /// ([`Vm::boot_error`]) refuses with an `Internal` error instead.
     ///
     /// The returned [`Value`] stays rooted (as one of the VM's last results) until the
     /// next `execute`, so it is safe to hold exactly that long; read anything you need
     /// from it before running more code.
     pub fn execute(&mut self, proto: Rc<Proto>) -> Result<Value, VmError> {
+        if let Some(why) = &self.boot_error {
+            return VmErrorKind::Internal {
+                detail: format!("the prelude failed to load: {why}"),
+            }
+            .err();
+        }
         if !self.state.frames.is_empty() {
             return VmErrorKind::Internal {
                 detail: "re-entrant execute".to_string(),
@@ -380,6 +433,7 @@ impl Vm {
             pc: 0,
             ret_base: 0,
             nresults: 2,
+            site: None,
         });
 
         let result = self.run();
@@ -428,9 +482,32 @@ impl Vm {
             match self.step(insn) {
                 Ok(Flow::Continue) => {}
                 Ok(Flow::Done) => return Ok(()),
-                Err(e) => return Err(attach(e, span)),
+                // An instruction with no span of its own is prelude code, whose faults
+                // belong to the user call it runs for.
+                Err(e) => return Err(attach(e, span.or_else(|| self.attribution_span()))),
             }
         }
+    }
+
+    /// The span a fault in span-less code is reported at: the user call being served.
+    /// Walking down from the top frame, a frame with spans answers the span of the
+    /// instruction it is executing (a calling frame's `pc` is past its `CALL`); a span-less
+    /// frame answers the `site` a tail call left on it; otherwise the walk continues to
+    /// its caller. With no such frame an error carries no span rather than a wrong one.
+    fn attribution_span(&self) -> Option<Span> {
+        for frame in self.state.frames.iter().rev() {
+            if !frame.proto.spans.is_empty() {
+                return frame
+                    .pc
+                    .checked_sub(1)
+                    .and_then(|at| frame.proto.spans.get(at))
+                    .copied();
+            }
+            if frame.site.is_some() {
+                return frame.site;
+            }
+        }
+        None
     }
 
     /// Execute one instruction. `frame.pc` already points past it.
@@ -775,6 +852,7 @@ impl Vm {
                     pc: 0,
                     ret_base: base + a,
                     nresults: c,
+                    site: None,
                 });
                 Ok(Flow::Continue)
             }
@@ -802,6 +880,13 @@ impl Vm {
         match self.callee_kind(callee) {
             Callee::Closure(proto) => {
                 self.check_scheme_arity(&proto, nargs)?;
+                // The reused frame is about to stop saying which call it serves, so the
+                // answer is taken first.
+                let site = if proto.spans.is_empty() {
+                    self.attribution_span()
+                } else {
+                    None
+                };
                 // This frame's extent ends here: any variable it still shares with a
                 // closure moves into its cell before the slide overwrites the register.
                 self.close_upvals_from(base);
@@ -818,6 +903,7 @@ impl Vm {
                 f.proto = proto;
                 f.closure = callee;
                 f.pc = 0;
+                f.site = site;
                 Ok(Flow::Continue)
             }
             // A tail call to a native runs it and returns its values to the caller of the
@@ -1626,6 +1712,7 @@ mod tests {
                 pc: 0,
                 ret_base: 0,
                 nresults: 2,
+                site: None,
             });
             let err = vm.run().unwrap_err();
             vm.state.frames.clear();
@@ -1704,6 +1791,7 @@ mod tests {
             pc: 0,
             ret_base: 0,
             nresults: 2,
+            site: None,
         });
         vm.state.open_top = open_top;
         roots::safepoint(&mut vm.heap, &vm.state);
@@ -1878,5 +1966,94 @@ mod tests {
             eval(&mut vm, "(define (g p) (car p)) (define h g) (h '(5))").as_fixnum(),
             Some(5)
         );
+    }
+
+    #[test]
+    fn the_prelude_loads() {
+        assert_eq!(Vm::new().boot_error(), None);
+    }
+
+    #[test]
+    fn a_failed_prelude_refuses_every_evaluation() {
+        let mut vm = quiet_vm();
+        vm.boot_error = Some("a stand-in failure".to_string());
+        let err = vm.eval_str("1").unwrap_err();
+        let error::RuseError::Vm(err) = err else {
+            panic!("expected a runtime error, got {err}");
+        };
+        assert_eq!(
+            err.kind,
+            VmErrorKind::Internal {
+                detail: "the prelude failed to load: a stand-in failure".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn prelude_mode_compiles_intrinsics() {
+        let mut vm = quiet_vm();
+        vm.eval_prelude_str("(define (%t p c) (%call-with-values p c))")
+            .unwrap();
+        // A private definition has only its alias.
+        assert!(vm.global("%t").is_none());
+        let Some(closure) = vm.global(&globals::alias("%t")) else {
+            panic!("the alias is unbound");
+        };
+        let Some(closure) = vm.heap.get::<Closure>(closure) else {
+            panic!("the alias is not bound to a closure");
+        };
+        let listing = crate::disasm::disassemble(&vm.heap, &closure.proto);
+        let producer = listing
+            .lines()
+            .position(|l| l.contains("CALL ") && l.contains("all results"));
+        let consumer = listing.lines().position(|l| l.contains("TAILCALL"));
+        assert!(
+            matches!((producer, consumer), (Some(p), Some(c)) if p + 1 == c),
+            "{listing}"
+        );
+    }
+
+    /// The point of the private namespace: prelude code names its helpers through
+    /// aliases, so redefining the public name leaves the prelude's own call alone.
+    #[test]
+    fn a_public_redefinition_leaves_prelude_references_alone() {
+        let mut vm = quiet_vm();
+        vm.eval_prelude_str("(define (helper) 'real) (define (uses-helper) (helper))")
+            .unwrap();
+        eval(&mut vm, "(define (helper) 'hijacked)");
+        let real = eval(&mut vm, "(uses-helper)");
+        assert_eq!(written(&vm, real), "real");
+        let hijacked = eval(&mut vm, "(helper)");
+        assert_eq!(written(&vm, hijacked), "hijacked");
+    }
+
+    #[test]
+    fn intrinsics_are_ordinary_identifiers_outside_the_prelude() {
+        let mut vm = quiet_vm();
+        let err = vm.eval_str("(%capture)").unwrap_err();
+        let error::RuseError::Vm(err) = err else {
+            panic!("expected a runtime error, got {err}");
+        };
+        assert_eq!(
+            err.kind,
+            VmErrorKind::UnboundVariable {
+                name: "%capture".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn an_intrinsic_with_the_wrong_argument_count_is_bad_syntax() {
+        let mut vm = quiet_vm();
+        for src in ["(%capture 1)", "(%apply f)", "(%wind-push a b c)"] {
+            let err = vm.eval_prelude_str(src).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    error::RuseError::Compile(crate::compiler::CompileError::BadSyntax { .. })
+                ),
+                "{src}: {err}"
+            );
+        }
     }
 }
