@@ -148,6 +148,12 @@ pub(crate) struct VmState {
     pub(crate) winds: Value,
     /// The exception handlers in effect, innermost first, as a Scheme list.
     pub(crate) handlers: Value,
+    /// The wind list the current error-time unwinding run began from; `'()` at every other
+    /// time. The prelude reads it to tell the extents of the dead evaluation, whose handlers
+    /// must not be offered what an `after` thunk raises, from the extents a thunk enters for
+    /// itself. Rooted, because the run can replace `winds` and leave this list reachable only
+    /// from here.
+    pub(crate) dead_winds: Value,
     /// The prelude's `%unwind-all` closure, which runs the pending `after` thunks of an
     /// evaluation that died. Held here rather than looked up by name so a program's
     /// definitions cannot change what unwinding does; `undefined` until boot ends.
@@ -231,6 +237,7 @@ impl Vm {
                 open_top: None,
                 winds: Value::NIL,
                 handlers: Value::NIL,
+                dead_winds: Value::NIL,
                 unwind_all: Value::UNDEFINED,
                 last_results: Vec::new(),
                 compiled: None,
@@ -535,19 +542,25 @@ impl Vm {
     /// be entered. Each would repeat forever with no record removed. A program cannot cause
     /// either: only a broken VM invariant, or an embedder's native storing a malformed list
     /// through [`NativeCtx::winds`].
+    ///
+    /// Each run is told the wind list it began from (`dead_winds`), so that when an `after`
+    /// thunk leaves through a continuation, the prelude can unwind the dead evaluation's
+    /// remaining extents with no handler installed, as `%unwind-all` does.
     fn unwind_dead_evaluation(&mut self) {
         while !self.state.winds.is_null() {
             let unwind_all = self.state.unwind_all;
             let is_pair = self.heap.get::<Pair>(self.state.winds).is_some();
             if !is_pair || self.enter_closure(unwind_all, &[]).is_err() {
                 self.state.winds = Value::NIL;
-                return;
+                break;
             }
+            self.state.dead_winds = self.state.winds;
             // Once entered over a pair, the run removes the head record before anything in
             // it can fail, so each run makes progress whatever its outcome.
             let _ = self.run();
             self.clear_stack();
         }
+        self.state.dead_winds = Value::NIL;
     }
 
     fn run(&mut self) -> Result<(), VmError> {
@@ -1407,6 +1420,7 @@ impl Vm {
             globals: &mut self.state.globals,
             winds: &mut self.state.winds,
             handlers: &mut self.state.handlers,
+            dead_winds: self.state.dead_winds,
         };
         match func {
             NativeImpl::One(f) => f(&mut ctx, &args).map(NativeResult::One),

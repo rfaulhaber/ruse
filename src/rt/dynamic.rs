@@ -4,8 +4,10 @@
 //! `(before after . handlers-at-entry)`, so leaving or entering an extent can restore the
 //! handlers that were in effect around its `dynamic-wind` call. `WINDPUSH`/`WINDPOP` and
 //! `HANDLERPUSH`/`HANDLERPOP` are thin shells over [`wind_push`], [`handler_push`] and
-//! [`pop`]; the four natives below read and replace the lists whole, which is all the
-//! prelude needs to sequence thunks (a native cannot call one).
+//! [`pop`]; the natives below read and replace the lists whole, which is all the prelude
+//! needs to sequence thunks (a native cannot call one). `%dead-winds` also reports the
+//! wind list an error-time unwinding began from, so the prelude can tell the extents of the
+//! dead evaluation from those an `after` thunk enters for itself.
 
 use crate::gc::Heap;
 use crate::rt::prims::{NativeCtx, NativeFn, arg};
@@ -21,6 +23,12 @@ pub(crate) const DEFS: &[(&str, usize, Option<usize>, NativeFn)] = &[
     ("%handlers", 0, Some(0), n_handlers),
     ("%set-handlers!", 1, Some(1), n_set_handlers),
 ];
+
+/// The native that reads the wind list an error-time unwinding began from. It follows the
+/// error natives in the table, so it is its own list to keep every earlier index where it
+/// was.
+pub(crate) const UNWIND_DEFS: &[(&str, usize, Option<usize>, NativeFn)] =
+    &[("%dead-winds", 0, Some(0), n_dead_winds)];
 
 /// `winds` with the record `(before after . handlers)` consed on.
 pub fn wind_push(
@@ -68,6 +76,10 @@ fn n_handlers(ctx: &mut NativeCtx<'_>, _args: &[Value]) -> Result<Value, VmError
 fn n_set_handlers(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
     *ctx.handlers = arg(args, 0);
     Ok(Value::UNSPECIFIED)
+}
+
+fn n_dead_winds(ctx: &mut NativeCtx<'_>, _args: &[Value]) -> Result<Value, VmError> {
+    Ok(ctx.dead_winds)
 }
 
 #[cfg(test)]

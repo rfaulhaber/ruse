@@ -63,14 +63,26 @@
                (b (if (> lb la) (%drop b (- lb la)) b)))
       (if (eq? a b) a (loop (cdr a) (cdr b))))))
 
+;; Whether a wind list is the one an error-time unwinding began from, or a tail of it. Wind
+;; lists are only consed onto, so identity is exact, and outside an unwinding the dead list
+;; is empty and this is one comparison.
+(define (%dead-wind-list? winds)
+  (let loop ((dead (%dead-winds)))
+    (cond ((null? dead) #f)
+          ((eq? dead winds) #t)
+          (else (loop (cdr dead))))))
+
 ;; Leave extents innermost first. A record comes off the wind list before its after thunk
-;; runs, so a continuation captured in the thunk belongs to the outer extent.
+;; runs, so a continuation captured in the thunk belongs to the outer extent. An extent of
+;; an evaluation being unwound after an error runs its after thunk with no handler, as
+;; %unwind-all does, because that evaluation's handlers must not be offered what its thunks
+;; raise; any other extent keeps the handlers it was entered under.
 (define (%unwind-to! base)
   (let ((winds (%winds)))
     (if (not (eq? winds base))
         (begin
           (%set-winds! (cdr winds))
-          (%set-handlers! (cddr (car winds)))
+          (%set-handlers! (if (%dead-wind-list? winds) '() (cddr (car winds))))
           ((cadr (car winds)))
           (%unwind-to! base)))))
 

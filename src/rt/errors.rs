@@ -127,6 +127,7 @@ mod tests {
             globals,
             winds: &mut winds,
             handlers: &mut handlers,
+            dead_winds: Value::NIL,
         };
         let NativeImpl::One(func) = def.func else {
             panic!("{name} returns several values");

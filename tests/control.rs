@@ -590,6 +590,70 @@ fn unwinding_continues_when_an_after_thunk_reenters_the_extent() {
     assert_eq!(show(&mut vm, "(reverse log)"), "(in out in out)");
 }
 
+/// A dead evaluation's handlers must not be offered what its `after` thunks raise, even when
+/// an `after` thunk leaves through a continuation and the extents it passes are unwound by
+/// `%rewind!` rather than by `%unwind-all`. The inner thunk escapes to a continuation of an
+/// earlier evaluation, which unwinds the outer extent; its raise has no handler left, so it
+/// ends that unwinding run, and the evaluation still reports the error that killed it.
+#[test]
+fn a_dead_evaluations_handlers_do_not_see_what_its_after_thunks_raise() {
+    let mut vm = vm();
+    eval(&mut vm, NOTE);
+    eval(
+        &mut vm,
+        "(define esc #f) (call/cc (lambda (c) (set! esc c)))",
+    );
+    let e = eval_err(
+        &mut vm,
+        "(with-exception-handler (lambda (e) (note (list 'handler e)) 0) \
+           (lambda () \
+             (dynamic-wind (lambda () #f) \
+               (lambda () \
+                 (dynamic-wind (lambda () #f) \
+                   (lambda () (raise-continuable 'boom) (car '())) \
+                   (lambda () (esc #f)))) \
+               (lambda () (raise-continuable 'in-after)))))",
+    );
+    assert!(matches!(
+        vm_kind(&e),
+        VmErrorKind::WrongType { op: "car", .. }
+    ));
+    assert!(vm.last_values().is_empty());
+    assert_eq!(show(&mut vm, "(reverse log)"), "((handler boom))");
+}
+
+/// What an `after` thunk installs for itself keeps working while an evaluation unwinds: here
+/// the thunk handles a raise from the `after` of an extent it entered itself, and that extent
+/// is left by a continuation, so it is unwound by `%rewind!` under its own recorded handlers
+/// and not the empty list a dead extent gets.
+#[test]
+fn unwinding_lets_an_after_thunk_handle_what_its_own_extents_raise() {
+    let mut vm = vm();
+    eval(&mut vm, NOTE);
+    let e = eval_err(
+        &mut vm,
+        "(dynamic-wind (lambda () #f) \
+           (lambda () (car '())) \
+           (lambda () \
+             (note 'dead-after) \
+             (call/cc (lambda (leave) \
+               (with-exception-handler (lambda (e) (note (list 'own-handler e)) 0) \
+                 (lambda () \
+                   (dynamic-wind (lambda () #f) \
+                     (lambda () (leave #f)) \
+                     (lambda () (raise-continuable 'raised-in-own-extent))))))) \
+             (note 'dead-after-done)))",
+    );
+    assert!(matches!(
+        vm_kind(&e),
+        VmErrorKind::WrongType { op: "car", .. }
+    ));
+    assert_eq!(
+        show(&mut vm, "(reverse log)"),
+        "(dead-after (own-handler raised-in-own-extent) dead-after-done)"
+    );
+}
+
 #[test]
 fn a_failed_evaluation_leaves_no_values_even_when_unwinding_finishes_another() {
     let mut vm = vm();

@@ -34,6 +34,9 @@ pub struct NativeCtx<'a> {
     pub globals: &'a mut Globals,
     pub winds: &'a mut Value,
     pub handlers: &'a mut Value,
+    /// The wind list the current error-time unwinding run began from, or `'()` outside one.
+    /// Read-only: only the VM sets it.
+    pub dead_winds: Value,
 }
 
 /// A native primitive: a plain function pointer, so the table stays `Copy`-cheap and a
@@ -194,6 +197,7 @@ pub fn install(prims: &mut PrimTable, heap: &mut Heap, globals: &mut Globals) {
     let dynamics = rt::dynamic::DEFS
         .iter()
         .chain(rt::errors::DEFS)
+        .chain(rt::dynamic::UNWIND_DEFS)
         .map(|&(name, min, max, func)| (name, min, max, NativeImpl::One(func)));
     for (name, min, max, func) in one.chain(many).chain(lists).chain(cells).chain(dynamics) {
         let index = prims.register(PrimDef {
@@ -572,6 +576,7 @@ mod tests {
             globals,
             winds: &mut winds,
             handlers: &mut handlers,
+            dead_winds: Value::NIL,
         };
         let NativeImpl::One(func) = def.func else {
             panic!("{name} returns several values");
@@ -625,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn the_error_natives_follow_the_dynamic_ones_and_keep_their_helpers_private() {
+    fn the_natives_after_the_dynamic_ones_keep_their_indices_and_their_helpers_private() {
         let (prims, mut heap, globals) = boot();
         assert_eq!(
             prims.lookup("%set-handlers!").map(|(index, _)| index),
@@ -639,6 +644,7 @@ mod tests {
             "file-error?",
             "%make-error-object",
             "%uncaught",
+            "%dead-winds",
         ]
         .into_iter()
         .enumerate()
@@ -763,6 +769,7 @@ mod tests {
                 globals: &mut globals,
                 winds: &mut winds,
                 handlers: &mut handlers,
+                dead_winds: Value::NIL,
             };
             let NativeImpl::One(func) = def.func else {
                 panic!("write returns several values");
