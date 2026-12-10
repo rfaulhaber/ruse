@@ -32,10 +32,19 @@ pub fn start_repl() -> Result<()> {
                 for expr in &exprs {
                     match vm.eval_expr(expr) {
                         Ok(_) => {
-                            // The unspecified value is what definitions and effects
-                            // return; echoing it would just be noise.
-                            for &v in vm.last_values().iter().filter(|v| !v.is_unspecified()) {
-                                println!("{}", value_to_string(vm.heap(), v, Style::Write));
+                            // A lone unspecified value is what definitions and effects
+                            // return; echoing it would just be noise. Among several values
+                            // it is one of them, and dropping it would misreport the count.
+                            let values = vm.last_values();
+                            let quiet = match values {
+                                [] => true,
+                                [v] => v.is_unspecified(),
+                                _ => false,
+                            };
+                            if !quiet {
+                                for &v in values {
+                                    println!("{}", value_to_string(vm.heap(), v, Style::Write));
+                                }
                             }
                         }
                         Err(e) => {

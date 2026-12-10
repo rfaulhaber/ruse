@@ -34,11 +34,16 @@ pub struct NativeCtx<'a> {
     pub heap: &'a mut Heap,
     pub out: &'a mut dyn Write,
     pub globals: &'a mut Globals,
-    pub winds: &'a mut Value,
-    pub handlers: &'a mut Value,
+    /// The wind list. Crate-private, like `handlers` and `dead_winds`: error-time unwinding and
+    /// `raise` trust these to be the lists the prelude built, so a non-list written from
+    /// outside would fault the VM on every offer of that fault to a handler, forever. Only
+    /// `rt::dynamic` replaces them.
+    pub(crate) winds: &'a mut Value,
+    /// The handler stack; see `winds`.
+    pub(crate) handlers: &'a mut Value,
     /// The wind list the current error-time unwinding run began from, or `'()` outside one.
     /// Read-only: only the VM sets it.
-    pub dead_winds: Value,
+    pub(crate) dead_winds: Value,
 }
 
 /// A native primitive: a plain function pointer, so the table stays `Copy`-cheap and a
