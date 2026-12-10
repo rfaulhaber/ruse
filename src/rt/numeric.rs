@@ -3,7 +3,9 @@
 //! Each native is a thin shell over [`Num`]: unbox the operands, run the one implementation
 //! in [`crate::num`], box the result. [`unary`] and [`binary`] carry that contract for
 //! natives that return a number; the predicates and the string conversions read their
-//! operands through [`operand`] directly.
+//! operands through [`operand`] directly. The three natives that return two values
+//! (`floor/`, `truncate/` and `exact-integer-sqrt`) are listed apart in [`MANY_DEFS`] and
+//! box both results through `pair`.
 
 use std::cmp::Ordering;
 

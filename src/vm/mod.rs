@@ -237,11 +237,27 @@ impl Vm {
 
     /// A VM writing `display`/`write`/`newline` output to `out`. Tests hand in a buffer.
     pub fn with_output(out: Box<dyn Write>) -> Self {
+        let mut vm = Self::without_prelude(out);
+        vm.load_prelude();
+        vm
+    }
+
+    /// A VM with the standard primitives and no prelude, discarding its output. Booting
+    /// compiles and runs the prelude inside the interpreter, which dominates a short test's
+    /// cost under Miri, so a lib test that calls no prelude procedure builds this instead.
+    /// With no boot-time `raise` or `%unwind-all`, a runtime error ends the evaluation as the
+    /// fault itself and no `after` thunk runs.
+    #[cfg(test)]
+    pub(crate) fn bare() -> Self {
+        Self::without_prelude(Box::new(Vec::new()))
+    }
+
+    fn without_prelude(out: Box<dyn Write>) -> Self {
         let mut heap = Heap::new();
         let mut globals = Globals::default();
         let mut prims = PrimTable::default();
         rt::prims::install(&mut prims, &mut heap, &mut globals);
-        let mut vm = Self {
+        Self {
             heap,
             state: VmState {
                 regs: Vec::new(),
@@ -262,9 +278,7 @@ impl Vm {
             out,
             frame_limit: DEFAULT_FRAME_LIMIT,
             boot_error: None,
-        };
-        vm.load_prelude();
-        vm
+        }
     }
 
     /// Why the boot prelude failed to load, if it did. A VM whose prelude failed refuses
@@ -1460,10 +1474,10 @@ impl Vm {
     ///
     /// The rest list is consed *before* the window is sized (pure reads plus allocation,
     /// which never collects) and stored after, because with no extra arguments its
-    /// register sits above the argument block and may not exist yet. Extra-argument
-    /// registers above a smaller callee window go stale, which is harmless: an open block
-    /// can run past the caller's window too, but they sit above every live window, which
-    /// the root walk never reads, and a later frame clears its window before using it.
+    /// register sits above the argument block and may not exist yet. Argument registers
+    /// above a callee window smaller than the block are left stale. That is harmless: they
+    /// sit above every live window, which is all the root walk reads, and a later frame
+    /// clears its window before using it.
     fn enter_window(&mut self, proto: &Proto, base: usize, nargs: usize) {
         if proto.has_rest {
             let nparams = usize::from(proto.nparams);
@@ -1754,7 +1768,7 @@ mod tests {
             max_window: 2,
             ..Proto::default()
         });
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         let v = vm.execute(main).unwrap();
         assert_eq!(v.as_fixnum(), Some(42));
     }
@@ -1783,7 +1797,7 @@ mod tests {
             Insn::iabc(Op::GetUpval, 0, 0, 0),
             Insn::iabc(Op::Return1, 0, 0, 0),
         ]);
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         let keys = [vm.heap_mut().symbol("bump"), vm.heap_mut().symbol("get")];
         let main = Rc::new(Proto {
             code: vec![
@@ -1821,7 +1835,7 @@ mod tests {
                 max_window: 3,
                 ..Proto::default()
             });
-            let mut vm = quiet_vm();
+            let mut vm = Vm::bare();
             let result = vm.execute(proto);
             result.map(|v| rt::arith::unbox(&vm.heap, v))
         };
@@ -1847,7 +1861,7 @@ mod tests {
             max_window: 1,
             ..Proto::default()
         });
-        let err = quiet_vm().execute(bad).unwrap_err();
+        let err = Vm::bare().execute(bad).unwrap_err();
         assert!(matches!(err.kind, VmErrorKind::Rejected { .. }));
     }
 
@@ -1861,7 +1875,7 @@ mod tests {
             max_window: 1,
             ..Proto::default()
         });
-        let err = quiet_vm().execute(proto).unwrap_err();
+        let err = Vm::bare().execute(proto).unwrap_err();
         assert!(matches!(
             err.kind,
             VmErrorKind::Unimplemented {
@@ -1920,7 +1934,7 @@ mod tests {
     #[test]
     fn tail_calls_reuse_the_frame_under_a_tiny_limit() {
         const N: i64 = if cfg!(miri) { 300 } else { 20_000 };
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         vm.set_frame_limit(4);
         eval(
             &mut vm,
@@ -1988,7 +2002,7 @@ mod tests {
     /// it must revoke the inlining licence for the forms after it.
     #[test]
     fn a_top_level_begin_sequences_the_inlining_licence() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         let v = eval(&mut vm, "(begin (define + -) (+ 10 1))");
         assert_eq!(v.as_fixnum(), Some(9));
         // And the redefinition escapes the begin, like any top-level define.
@@ -2008,7 +2022,7 @@ mod tests {
             max_window: 1,
             ..Proto::default()
         });
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         let err = vm.execute(proto).unwrap_err();
         assert!(matches!(err.kind, VmErrorKind::Rejected { .. }), "{err}");
 
@@ -2060,7 +2074,7 @@ mod tests {
         let clo = Insn::iabx(Op::Closure, 0, 0);
         let call = |c| Insn::iabc(Op::Call, 0, 1, c);
         let ret1 = Insn::iabc(Op::Return1, 0, 0, 0);
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         // C=0 then RETURN B=0: every value reaches the bottom frame.
         let v = run_over_two_values(&mut vm, vec![clo, call(0), Insn::iabc(Op::Return, 0, 0, 0)])
             .unwrap();
@@ -2097,7 +2111,7 @@ mod tests {
 
     #[test]
     fn an_open_block_feeds_the_next_call() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         let list = vm.global("list").unwrap();
         // `(list (values 1 2))`, spread: the open block is the argument list.
         let spread = |rest: &[Insn]| {
@@ -2127,7 +2141,7 @@ mod tests {
 
     #[test]
     fn a_native_result_in_an_open_context_is_one_value() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         let list = vm.global("list").unwrap();
         // `(list 5)` with C=0: one value, delivered as an open block of length one.
         let proto = Rc::new(Proto {
@@ -2165,7 +2179,7 @@ mod tests {
             }))
             .unwrap()
         };
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         let v = run(&mut vm, 2, Insn::iabc(Op::Return1, 0, 0, 0));
         assert!(v.is_unspecified());
         run(&mut vm, 0, Insn::iabc(Op::Return, 0, 0, 0));
@@ -2178,7 +2192,7 @@ mod tests {
     /// name the offending instruction.
     #[test]
     fn an_open_operand_with_nothing_open_is_rejected_by_name() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         for insn in [
             Insn::iabc(Op::Call, 0, 0, 1),
             Insn::iabc(Op::TailCall, 0, 0, 0),
@@ -2227,7 +2241,7 @@ mod tests {
                 mnemonic: Op::Call.mnemonic()
             }
         );
-        let err = quiet_vm().execute(proto).unwrap_err();
+        let err = Vm::bare().execute(proto).unwrap_err();
         assert_eq!(
             err.kind,
             VmErrorKind::Rejected {
@@ -2238,7 +2252,7 @@ mod tests {
 
     #[test]
     fn an_empty_begin_leaves_no_stale_values() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         run_over_two_values(
             &mut vm,
             vec![
@@ -2323,7 +2337,7 @@ mod tests {
 
     #[test]
     fn apply_spreads_a_list_into_an_open_block() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         let plus = vm.global("+").unwrap();
         let call_then_return = [
             Insn::iabc(Op::Call, 0, 0, 2),
@@ -2362,7 +2376,7 @@ mod tests {
 
     #[test]
     fn a_closure_takes_an_open_block_through_call_and_tailcall() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         eval(&mut vm, "(define (sum3 a b c) (+ a b c))");
         let sum3 = vm.global("sum3").unwrap();
         let list = fixnum_list(&mut vm, &[1, 2, 3]);
@@ -2383,7 +2397,7 @@ mod tests {
 
     #[test]
     fn a_rest_parameter_collects_a_block_longer_than_its_window() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         // `(lambda (a . rest) (values a rest))` in a window of two registers.
         let split = Rc::new(Proto {
             code: vec![Insn::iabc(Op::Return, 0, 3, 0)],
@@ -2417,7 +2431,7 @@ mod tests {
 
     #[test]
     fn primcall_takes_an_open_block() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         let Some((index, _)) = vm.prims.lookup("list") else {
             panic!("list is a core primitive");
         };
@@ -2439,7 +2453,7 @@ mod tests {
 
     #[test]
     fn natives_work_through_call_tailcall_and_primcall() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         // PRIMCALL: licensed direct emission. CALL: through a variable. TAILCALL: a
         // native in tail position of a closure.
         assert_eq!(eval(&mut vm, "(car '(7 8))").as_fixnum(), Some(7));
@@ -2460,7 +2474,7 @@ mod tests {
 
     #[test]
     fn a_failed_prelude_refuses_every_evaluation() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         vm.boot_error = Some("a stand-in failure".to_string());
         let err = vm.eval_str("1").unwrap_err();
         let error::RuseError::Vm(err) = err else {
@@ -2476,7 +2490,7 @@ mod tests {
 
     #[test]
     fn prelude_mode_compiles_intrinsics() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         vm.eval_prelude_str("(define (%t p c) (%call-with-values p c))")
             .unwrap();
         // A private definition has only its alias.
@@ -2502,7 +2516,7 @@ mod tests {
     /// aliases, so redefining the public name leaves the prelude's own call alone.
     #[test]
     fn a_public_redefinition_leaves_prelude_references_alone() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         vm.eval_prelude_str("(define (helper) 'real) (define (uses-helper) (helper))")
             .unwrap();
         eval(&mut vm, "(define (helper) 'hijacked)");
@@ -2514,7 +2528,7 @@ mod tests {
 
     #[test]
     fn intrinsics_are_ordinary_identifiers_outside_the_prelude() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         let err = vm.eval_str("(%capture)").unwrap_err();
         let error::RuseError::Vm(err) = err else {
             panic!("expected a runtime error, got {err}");
@@ -2529,7 +2543,7 @@ mod tests {
 
     #[test]
     fn an_intrinsic_with_the_wrong_argument_count_is_bad_syntax() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         for src in ["(%capture 1)", "(%apply f)", "(%wind-push a b c)"] {
             let err = vm.eval_prelude_str(src).unwrap_err();
             assert!(
@@ -2544,7 +2558,7 @@ mod tests {
 
     #[test]
     fn a_never_returning_procedure_discards_its_callers_stack() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         vm.eval_prelude_str("(define (nr-call f) (%never-returns) (f))")
             .unwrap();
         // Nothing is left to return to, so the procedure's value ends the evaluation.
@@ -2593,7 +2607,7 @@ mod tests {
 
     #[test]
     fn a_never_returning_procedure_checks_its_arity_before_discarding() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         vm.eval_prelude_str("(define (nr-id x) (%never-returns) x)")
             .unwrap();
         let Err(error::RuseError::Vm(e)) = vm.eval_str("(+ 1 (nr-id 1 2))") else {
@@ -2604,7 +2618,7 @@ mod tests {
 
     #[test]
     fn an_error_after_a_discard_keeps_the_callers_span() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         vm.eval_prelude_str("(define (nr-car x) (%never-returns) (car x))")
             .unwrap();
         let Err(error::RuseError::Vm(e)) = vm.eval_str("(+ 1 (nr-car 5))") else {
@@ -2616,7 +2630,7 @@ mod tests {
 
     #[test]
     fn the_flag_is_prelude_only_and_shows_in_listings() {
-        let mut vm = quiet_vm();
+        let mut vm = Vm::bare();
         vm.eval_prelude_str("(define (nr-id x) (%never-returns) x)")
             .unwrap();
         let Some(closure) = vm.global(&globals::alias("nr-id")) else {
@@ -2706,6 +2720,36 @@ mod tests {
         else {
             panic!("expected a VM error");
         };
+        assert!(matches!(e.kind, VmErrorKind::WrongType { op: "car", .. }));
+        assert!(vm.state.winds.is_null());
+        assert_eq!(eval(&mut vm, "(+ 1 1)").as_fixnum(), Some(2));
+    }
+
+    /// With no boot-time `raise` or `%unwind-all`, nothing is offered to handlers and nothing
+    /// is unwound: a fault ends the evaluation as itself, at its span, and a wind record left
+    /// pending is dropped rather than waited on.
+    #[test]
+    fn a_bare_vm_reports_a_runtime_error_as_the_fault_itself() {
+        let mut vm = Vm::bare();
+        assert!(vm.state.raise == Value::UNDEFINED && vm.global("raise").is_none());
+        let Err(error::RuseError::Vm(e)) = vm.eval_str("(car 1)") else {
+            panic!("expected a VM error");
+        };
+        assert!(matches!(e.kind, VmErrorKind::WrongType { op: "car", .. }));
+        assert_eq!(e.span.map(|s| (s.offset(), s.len())), Some((0, 7)));
+
+        let pending_wind = Rc::new(Proto {
+            code: vec![
+                Insn::iasbx(Op::LoadI, 0, 0),
+                Insn::iasbx(Op::LoadI, 1, 0),
+                Insn::iabc(Op::WindPush, 0, 1, 0),
+                Insn::iabc(Op::Car, 0, 0, 0),
+                Insn::iabc(Op::Return1, 0, 0, 0),
+            ],
+            max_window: 2,
+            ..Proto::default()
+        });
+        let e = vm.execute(pending_wind).unwrap_err();
         assert!(matches!(e.kind, VmErrorKind::WrongType { op: "car", .. }));
         assert!(vm.state.winds.is_null());
         assert_eq!(eval(&mut vm, "(+ 1 1)").as_fixnum(), Some(2));

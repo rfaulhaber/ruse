@@ -19,14 +19,14 @@ use super::VmState;
 // root sets by construction: every register in `[base, base + max_window)` was cleared to
 // `undefined` at frame entry (or, for a frame a continuation reinstates, copied from a
 // snapshot that held only words live when it was taken, with the rest `undefined`) and only
-// ever rewritten with live values. While an open block is pending, the top frame's range grows to cover it: only a delivery
-// into that frame produces a block, it writes every word of `[ret_base, open_top)`, and
-// nothing frees those objects while the block is reported, so the words are live even
-// where the block runs past the window. Registers above the deepest live window and any
-// open block are neither reported nor ever read again, so stale words there are harmless.
-// Open cells must be reported here because closing writes to them even after every closure
-// that shared them has died; the variable an open cell names lives in a register a frame
-// walk already reports.
+// ever rewritten with live values. While an open block is pending, the top frame's range
+// grows to cover it: only a delivery into that frame produces a block, it writes every word
+// of `[ret_base, open_top)`, and nothing frees those objects while the block is reported,
+// so the words are live even where the block runs past the window. Registers above the
+// deepest live window and any open block are neither reported nor ever read again, so stale
+// words there are harmless. Open cells must be reported here because closing writes to them
+// even after every closure that shared them has died; the variable an open cell names lives
+// in a register a frame walk already reports.
 unsafe impl Trace for VmState {
     fn trace(&self, tracer: &mut Tracer<'_>) {
         let top_frame = self.frames.len().saturating_sub(1);

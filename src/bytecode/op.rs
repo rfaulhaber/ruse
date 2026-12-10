@@ -168,9 +168,9 @@ ops! {
     /// Return exactly RA. The common case, minus RETURN's count arithmetic.
     0x25 Return1 "RETURN1" Abc;
     /// `APPLY A B` spreads the proper list in `R[A+B-1]` into registers from there upward
-    /// and leaves the open top after the last element; a `CALL` or `TAILCALL` with `B=0`
-    /// on the same `A` must follow. `B` is at least 2 (the callee, then the list), and
-    /// `B=0` is rejected. C is unused.
+    /// and leaves the open top after the last element. The next instruction must take that
+    /// block: a `CALL`, `TAILCALL` or `PRIMCALL` with `B=0`, or a `RETURN` with `B=0`. `B`
+    /// is at least 2 (the callee, then the list), and `B=0` is rejected. C is unused.
     0x26 Apply "APPLY" Abc;
 
     // -------------------------------------------------------------- closures and variables
@@ -228,9 +228,10 @@ ops! {
     0x3C HandlerPop "HANDLERPOP" Abc;
     /// Call the boot-time `raise` (`B=0`) or `raise-continuable` (`B=1`) on RA, as a `CALL`
     /// of it would, with RA as the callee's `r0`. `raise` never returns and discards the
-    /// stack; a continuable raise returns its handler's one value into RA, so the compiler
-    /// must place a real terminator after it. The callees are the prelude's own closures,
-    /// not whatever the public names are bound to. B is a flag; C unused.
+    /// stack; a continuable raise returns its handler's one value into RA and resumes at the
+    /// next instruction, so the verifier does not count `RAISE` as a terminator. The callees
+    /// are the prelude's own closures, not whatever the public names are bound to. B is a
+    /// flag; C unused.
     0x3D Raise "RAISE" Abc;
 }
 

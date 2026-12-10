@@ -174,7 +174,10 @@
   (raise (%make-error-object message irritants)))
 
 ;; Two objects no program can name: what a parameter is called with to set it, and to fetch
-;; its converter. Only `parameterize`'s lowering reaches them.
+;; its converter. Only `parameterize`'s lowering names them, but it calls whatever procedure
+;; sits in parameter position with both, so a procedure that is not a parameter is handed
+;; them, and can then set a real parameter past its converter. R7RS makes that program
+;; erroneous; the reference protocol it transcribes has the same property.
 (define %param-set (list 'set))
 (define %param-convert (list 'convert))
 

@@ -18,7 +18,7 @@ This document specifies the instruction set architecture (ISA) for the Ruse VM. 
 
 3. **Fixnum fast path, tower slow path.** Arithmetic opcodes check both operands for the fixnum tag (a single mask-and-compare under NaN-boxing), answer on the fast path inside the runtime function if both match, and otherwise call out to the numeric tower runtime (bignums, rationals, flonums, complex). The bytecode never encodes numeric representation — that is a runtime property of the values.
 
-4. **Multiple values are first-class in the calling convention, not bolted on.** `values` and `call-with-values` compile to ordinary `RETURN`/`CALL` instructions using open-ended operand counts (the Lua `B=0`/`C=0` trick). No separate MV register file, no MV opcodes.
+4. **Multiple values are first-class in the calling convention, not bolted on.** Several values travel through ordinary `RETURN`/`CALL` instructions using open-ended operand counts (the Lua `B=0`/`C=0` trick); `values` is a native that returns many and `call-with-values` a prelude procedure over those instructions (§4.7). No separate MV register file, no MV opcodes.
 
 5. **Continuations and tail calls are non-negotiable.** `TAILCALL` reuses the current frame unconditionally — proper tail calls are a correctness requirement (R7RS §3.5), not an optimization. `CAPTURECC` snapshots frames; continuations are *callable objects*, so invoking one is just `CALL`.
 
@@ -39,8 +39,8 @@ Full detail lives in the RUVM spec; this section fixes only what the ISA depends
 - **Registers**: each call frame owns a window of up to **250** registers (`R0`–`R249`) within a flat per-fiber register array. 8-bit operand fields address registers 0–255; values 250–255 are reserved for future addressing-mode escapes.
 - **Frames**: a frame records the callee closure, return address, window base, expected result count, and `fiber_id`.
 - **Calling convention** (Lua-style): for `CALL A B C`, the callee sits in `R[A]`, arguments in `R[A+1] … R[A+B-1]`. On entry the callee's window is rebased so its `R0` aliases the caller's `R[A+1]` — argument passing is free.
-- **Prototypes** (compiled functions) carry: the instruction array, constant pool, upvalue descriptors, child prototypes, arity metadata (`nparams`, `has_rest`), max window size, and a line-info side table. **Rest-argument collection is driven by prototype metadata at call entry, not by an opcode** — the VM conses extra arguments into a list in `R[nparams]` when `has_rest` is set.
-- **Per-fiber stacks**: the wind stack (dynamic-wind), handler stack (exceptions), and frame stack are fiber-local. `CAPTURECC` snapshots all three.
+- **Prototypes** (compiled functions) carry: the instruction array, constant pool, upvalue descriptors, child prototypes, arity metadata (`nparams`, `has_rest`), a `never_returns` flag, max window size, and a line-info side table. **Rest-argument collection is driven by prototype metadata at call entry, not by an opcode** — the VM conses extra arguments into a list in `R[nparams]` when `has_rest` is set. **So is the never-returns discard**: `CALL`, `TAILCALL` and `RAISE` entering a closure whose prototype carries `never_returns` check its arity and then discard the caller's whole stack — every open upvalue is closed, and the frames, registers and any open block are emptied — so the callee runs as the bottom frame with the full frame budget. Only the prelude can set the flag (its `(%never-returns)` declaration), and `raise` and the closure that `call/cc` hands out carry it. The disassembler prints it in the prototype header.
+- **Per-fiber state**: the frame stack, the wind list (`dynamic-wind` records) and the handler list (exceptions) are fiber-local; the two lists are ordinary Scheme lists the VM holds as roots. `CAPTURECC` snapshots all three.
 
 ---
 
@@ -193,17 +193,19 @@ The traversal hot path. Each fast-paths on the pair tag and signals a wrong-type
 
 ### 4.7 Function calls and returns (5)
 
-The calling-convention core. `B` encodes argument count as `B−1` (so `B=0` means "varargs: arguments run from `R[A+1]` to the top of the frame," used by `apply` and multiple-value forwarding). `C` encodes expected result count as `C−1` (`C=0` means "all results, multiple-value context").
+The calling-convention core. `B` encodes argument count as `B−1`; `B=0` means the arguments are an **open block**, running from `R[A+1]` to the open top that the immediately preceding instruction left (used by `apply` and multiple-value forwarding). `C` encodes the receiving context of the call's results: `C=0` takes all of them as an open block starting at `RA`; `C=1` is a call for effect and accepts, then discards, any number; `C=2` wants one value (zero values yield the unspecified value, two or more are a `WrongValueCount` error); `C=n` for `n≥3` wants exactly `n−1`, and any other count is a `WrongValueCount` error.
 
 | Op | Format | Effect |
 |----|--------|--------|
-| `CALL A B C` | iABC | Call `RA` with args `R[A+1..A+B-1]`; place `C−1` results starting at `RA`. `B=0`/`C=0` = open-ended (see above). |
-| `TAILCALL A B` | iABC | Proper tail call: replace current frame, call `RA` with `R[A+1..A+B-1]`. Never returns to current frame. Mandatory for R7RS. |
-| `RETURN A B` | iABC | Return `B−1` values from `R[A..A+B-2]`. `B=0` returns all values from `RA` to top — this is how `values` with a runtime-variable count returns. `B=1` returns zero values. |
+| `CALL A B C` | iABC | Call `RA` with args `R[A+1..A+B-1]`; deliver the results to `RA` and up as `C` says. `B=0`/`C=0` = open-ended (see above). The callee may be a closure (a frame is pushed), a native (run with no frame) or a continuation (invoking it abandons the current stack, §4.10); entering a closure whose prototype is flagged `never_returns` discards the caller's stack first (§2). |
+| `TAILCALL A B` | iABC | Proper tail call: close the current frame's open upvalues, replace the frame, call `RA` with `R[A+1..A+B-1]` (the open block when `B=0`). Never returns to current frame. Mandatory for R7RS. |
+| `RETURN A B` | iABC | Return `B−1` values from `R[A..A+B-2]`. `B=0` returns the open block from `RA` to the open top — this is how a runtime-variable count of values returns. `B=1` returns zero values. |
 | `RETURN1 A` | iABC | Return exactly the single value `RA`. The overwhelmingly common case; avoids the count arithmetic of `RETURN`. |
-| `APPLY A B` | iABC | Like `CALL` but the last argument register holds a list to be spread. Implements `apply` without consing a fresh arg vector when avoidable. |
+| `APPLY A B` | iABC | The spread step of `apply`: the proper list in `R[A+B-1]` (the last argument register) is spread into registers from there upward, leaving an open block that ends at the open top. The next instruction must take that block: a `CALL`, `TAILCALL` or `PRIMCALL` with `B=0`, or a `RETURN` with `B=0`. `B` is at least 2 (the callee, then the list) and `B=0` is rejected; an improper or cyclic list is a `WrongType` error. |
 
-**Multiple values:** `(values 1 2 3)` compiles to placing 1,2,3 in consecutive registers and `RETURN A 4`. `(call-with-values producer consumer)` calls `producer` with `C=0` (accept all results), leaves them in place, then `CALL`s `consumer` with `B=0` (forward all). No dedicated MV machinery — the open-ended counts *are* the mechanism. A single-value continuation receiving multiple values, or vice versa, is detected by the frame's expected-count field.
+**Multiple values and the open top.** There are no value registers: a callee's results reach the caller's window through one delivery routine, shaped by `C`. `C=0` and `APPLY` leave an open block and record one past its last register as the VM's *open top*; the next instruction takes the block as its operands and the open top ceases to exist. The load-time verifier enforces the pairing: every producer (`CALL` with `C=0`, any `APPLY`) is directly followed by a consumer (`CALL`, `TAILCALL` or `PRIMCALL` with `B=0`, `RETURN` with `B=0`), every consumer is directly preceded by a producer, the block starts no lower than the register the consumer reads from, and no jump lands on a consumer. The collector's root walk extends the top frame over a pending open block, since one can outgrow its window.
+
+`values` is a native that returns all its arguments as separate values; a Scheme procedure returns several with `RETURN`'s `B≥3` or `B=0`. `(call-with-values producer consumer)` is the prelude's procedure over an intrinsic: it `CALL`s `producer` with `C=0`, leaving its results as an open block, then `TAILCALL`s `consumer` with `B=0`, so the consumer runs in tail position (R7RS §3.5) on whatever arrived. No dedicated MV machinery — the open-ended counts *are* the mechanism. `PRIMCALL` delivers exactly one value, so a native that returns other than one (`values`, `floor/`, `truncate/`, `exact-integer-sqrt`) is always reached through a real `CALL`, whose `C` shapes what it delivers. A count that disagrees with the receiving context is detected at delivery. Compiling `values` and `call-with-values` directly to `RETURN`/`CALL` at user call sites (the values in consecutive registers, `RETURN A 4`) stays available as a later optimization.
 
 ### 4.8 Closures and variables (7)
 
@@ -218,6 +220,8 @@ The calling-convention core. `B` encodes argument count as `B−1` (so `B=0` mea
 | `CLOSEUPVALS A` | iABC | Close all open upvalues at register ≥ A without jumping. For block scopes (`let` bodies) that capture and then fall through rather than loop. |
 
 Globals are resolved to integer slots at link time; `K[Bx]` holds the symbol for error reporting and late binding (REPL redefinition — R7RS §5.4 requires redefinition to take retroactive effect, so global access is one indirection through a slot table, never inlined to a direct address).
+
+`SETUPVAL` keeps its meaning, but the compiler does not emit it. A variable that is assigned, or a `letrec`-family binding captured before it is initialized, lives in a heap cell reached through three private natives, `%make-cell`, `%cell-ref` and `%cell-set!` (each a `PRIMCALL`), and the register that holds a cell is never rewritten. That is what lets a continuation copy registers without recording upvalue cells (§4.10); §6.2 shows the result.
 
 ### 4.9 Vectors, strings, and the runtime bridge (4)
 
@@ -234,14 +238,14 @@ Globals are resolved to integer slots at link time; `K[Bx]` holds the symbol for
 
 | Op | Format | Effect |
 |----|--------|--------|
-| `CAPTURECC A` | iABC | `RA :=` a continuation object snapshotting the current fiber's frame stack, wind stack, and handler stack. Implements `call/cc`. The continuation is an ordinary callable — invoking it is `CALL`. |
-| `WINDPUSH A B` | iABC | Push a `dynamic-wind` record: before-thunk `RA`, after-thunk `RB`, onto the fiber wind stack. The compiler emits the before-call, this push, the body, a pop, and the after-call. |
-| `WINDPOP` | iABC | Pop the top wind record (normal exit from a `dynamic-wind` body). |
-| `HANDLERPUSH A sBx` | iAsBx | Push exception handler `RA`; on `raise`, control transfers to `PC+sBx`. Implements `with-exception-handler`/`guard`. |
-| `HANDLERPOP` | iABC | Pop the top handler. |
-| `RAISE A B` | iABC | Raise condition `RA`. `B` flag: continuable (`raise-continuable`) vs not (`raise`). Unwinds handler and wind stacks per R7RS §6.11. |
+| `CAPTURECC A` | iABC | `RA :=` the continuation of the current frame's call: a heap object holding a copy of the registers and frames *below* the current frame, with the wind list and handler list in effect now. Invoking it with values behaves exactly as if the current frame had returned them, any number of times. The current frame's own registers are not saved, and no upvalue cell is touched. Only the prelude emits it (as the `%capture` intrinsic), to implement `call/cc`. The continuation is an ordinary callable — invoking it is `CALL` — and invoking it closes every open upvalue, replaces the register file and frame stack with the snapshot's, and delivers the arguments. |
+| `WINDPUSH A B` | iABC | Push the `dynamic-wind` record `(RA RB . handlers)` onto the wind list: before-thunk `RA`, after-thunk `RB`, and the handler list in effect now, which a rewind reinstates around each thunk. The VM only records the thunks; the prelude's `dynamic-wind` sequences the before-call, this push, the body, a pop and the after-call. |
+| `WINDPOP` | iABC | Drop the innermost wind record (normal exit from a `dynamic-wind` body). Rejects when the wind list is empty. |
+| `HANDLERPUSH A sBx` | iAsBx | Push exception handler `RA` onto the handler list. `sBx` is unused and must encode zero, which the verifier enforces: `with-exception-handler` is non-transferring (`raise-continuable` returns to the raise point) and `guard` transfers control by capturing a continuation, so no handler has an escape target. The VM only records the handler; `raise` and `raise-continuable`, in the prelude, are what call it. |
+| `HANDLERPOP` | iABC | Drop the innermost handler. Rejects when the handler list is empty. |
+| `RAISE A B` | iABC | Call the VM's boot-time `raise` (`B=0`) or `raise-continuable` (`B=1`) closure on `RA`, exactly as `CALL` would, with `RA` as the callee's `r0`. `raise` carries the never-returns flag, so it discards the stack; a continuable raise returns its handler's one value into `RA`. The callees are the prelude's own closures, not whatever the public names are bound to now. The compiler never emits it: user code calls the globals. |
 
-Continuation invocation interacts with the wind stack exactly as R7RS §6.10 specifies: the VM computes the common ancestor of the current and target wind-stack states and runs the appropriate `after`/`before` thunks while unwinding/rewinding. This logic lives in the VM's continuation-restore routine, not in bytecode.
+Continuation invocation interacts with the wind list exactly as R7RS §6.10 specifies, but the sequencing lives in the prelude, not in the VM or in a native: the closure `call/cc` hands out finds the common tail of the current wind list and the target's, runs the `after` thunks out to it and the `before` thunks back in (outermost first), each in the handler list of its own `dynamic-wind` call, and only then applies the continuation. The VM never calls Scheme: no native calls a procedure, and the dispatch loop is never re-entered from Rust.
 
 The concurrency opcodes from the RUVM spec (`SPAWN`, `YIELD`, `RESUME`, `CHANMAKE`, `CHANSEND`, `CHANRECV`) are **deferred to RBC-2**. They depend on the fiber scheduler, which postdates a working sequential VM. Reserving their opcode numbers now (`0x40`–`0x45`) prevents renumbering churn later.
 
@@ -278,7 +282,7 @@ Renumbering, should it ever be needed, is deliberately cheap: nothing outside `s
 
 ## 6. Worked Compilations
 
-These listings are the disassembler's own output for hand-assembled prototypes, verified by the load-time verifier and frozen as `insta` snapshots in `tests/disasm.rs`. They supersede this spec's earlier schematic sketches, which took liberties (constants in register operands, approximate offsets) that a real encoding cannot.
+These listings are the disassembler's own output for hand-assembled prototypes, verified by the load-time verifier and frozen as `insta` snapshots in `tests/disasm.rs`. They supersede this spec's earlier schematic sketches, which took liberties (constants in register operands, approximate offsets) that a real encoding cannot. §6.2 and §6.3 are what the compiler emits for their sources; the `PRIMCALL` operands in §6.2 are native-table indices, which are not frozen.
 
 ### 6.1 Tail-recursive factorial
 
@@ -310,21 +314,30 @@ Notes on the derivation: `NUMEQ` compares two registers, so the constant `0` is 
 ```
 
 ```
-; proto make-counter: nparams=0 has_rest=false window=2 consts=0 upvals=0 protos=1
-0000  LOADI       r0, 0
-0001  CLOSURE     r1, p0
-0002  CLOSEUPVALS r0
-0003  RETURN1     r1
+; proto make-counter: nparams=0 has_rest=false window=4 consts=0 upvals=0 protos=1
+0000  LOADI       r1, 0
+0001  MOVE        r3, r1
+0002  PRIMCALL    r2, 2, 102            ; prim 102, 1 arg
+0003  MOVE        r1, r2
+0004  CLOSURE     r0, p0
+0005  RETURN1     r0
 
-; proto make-counter.p0: nparams=0 has_rest=false window=1 consts=0 upvals=1 protos=0
-;   u0 <- parent local r0
-0000  GETUPVAL    r0, u0
-0001  ADDI        r0, r0, 1
-0002  SETUPVAL    r0, u0                ; u0 := r0
-0003  RETURN1     r0
+; proto make-counter.p0: nparams=0 has_rest=false window=8 consts=0 upvals=1 protos=0
+;   u0 <- parent local r1
+0000  GETUPVAL    r3, u0
+0001  GETUPVAL    r7, u0
+0002  PRIMCALL    r6, 2, 103            ; prim 103, 1 arg
+0003  MOVE        r5, r6
+0004  ADDI        r4, r5, 1
+0005  PRIMCALL    r2, 3, 104            ; prim 104, 2 args
+0006  LOADIMM     r1, unspecified
+0007  GETUPVAL    r2, u0
+0008  PRIMCALL    r1, 2, 103            ; prim 103, 1 arg
+0009  MOVE        r0, r1
+0010  RETURN1     r0
 ```
 
-The capture is described by the child prototype's descriptor table (`u0 <- parent local r0`), read by `CLOSURE` — there are no trailing pseudo-instructions. The upvalue starts *open* (pointing at `make-counter`'s `r0`); `CLOSEUPVALS 0` moves it into a heap cell as the frame exits, so the counter persists and two counters get independent cells.
+`n` is assigned, so it lives in a heap cell: the parent makes the cell with `%make-cell` (native 102) and `r1`, `n`'s register, holds it. The closure captures that register, described by the child prototype's descriptor table (`u0 <- parent local r1`), read by `CLOSURE` — there are no trailing pseudo-instructions — and reads and writes the cell through `%cell-ref` (103) and `%cell-set!` (104). Because the register that holds a cell is never rewritten, there is no `SETUPVAL` and no `CLOSEUPVALS`: the upvalue starts *open* on `r1`, and `RETURN1` closes it as the frame exits, copying the register's value, the cell, into the upvalue. The counter persists, and two counters get independent cells because each call to `make-counter` makes its own. The `LOADIMM` is the `set!` expression's own value, discarded.
 
 ### 6.3 call/cc escape
 
@@ -333,20 +346,45 @@ The capture is described by the child prototype's descriptor table (`u0 <- paren
 ```
 
 ```
-; proto main: nparams=0 has_rest=false window=4 consts=0 upvals=0 protos=1
-0000  LOADI       r1, 1
-0001  CLOSURE     r2, p0
-0002  CAPTURECC   r3
-0003  CALL        r2, 2, 2              ; 1 arg, 1 result
-0004  ADD         r0, r1, r2
+; proto main: nparams=0 has_rest=false window=4 consts=1 upvals=0 protos=1
+0000  GETGLOBAL   r2, k0                ; call/cc
+0001  CLOSURE     r3, p0
+0002  CALL        r2, 2, 2              ; 1 arg, 1 result
+0003  MOVE        r1, r2
+0004  ADDI        r0, r1, 1
 0005  RETURN1     r0
 
-; proto main.p0: nparams=1 has_rest=false window=2 consts=0 upvals=0 protos=0
-0000  LOADI       r1, 10
-0001  TAILCALL    r0, 2                 ; 1 arg
+; proto main.p0: nparams=1 has_rest=false window=4 consts=0 upvals=0 protos=0
+0000  MOVE        r2, r0
+0001  LOADI       r3, 10
+0002  TAILCALL    r2, 2                 ; 1 arg
 ```
 
-`CAPTURECC` writes the continuation directly into `r3` — the call's argument slot — so no `MOVE` is needed. Inside the lambda, `(k 10)` is in tail position and the continuation is an ordinary callable, so invoking it is a `TAILCALL`; the VM recognizes the callee as a continuation and restores the snapshot, delivering 10 to the `ADD`. Result: 11.
+`call/cc` is the prelude's procedure, so user code reaches it through an ordinary global call, and `CAPTURECC` appears only in the prelude's own listing:
+
+```
+; proto call-with-current-continuation: nparams=1 has_rest=false window=6 consts=1 upvals=0 protos=1
+0000  CAPTURECC   r2
+0001  GETGLOBAL   r4, k0                ;  %winds
+0002  CALL        r4, 1, 2              ; 0 args, 1 result
+0003  MOVE        r3, r4
+0004  MOVE        r4, r0
+0005  CLOSURE     r5, p0
+0006  TAILCALL    r4, 2                 ; 1 arg
+
+; proto call-with-current-continuation.p0: nparams=0 has_rest=true never_returns window=5 consts=1 upvals=2 protos=0
+;   u0 <- parent local r3
+;   u1 <- parent local r2
+0000  GETGLOBAL   r3, k0                ;  %rewind!
+0001  GETUPVAL    r4, u0
+0002  CALL        r3, 2, 1              ; 1 arg, 0 results
+0003  GETUPVAL    r2, u1
+0004  MOVE        r3, r0
+0005  APPLY       r2, 2                 ; 1 arg, last spread, all results
+0006  TAILCALL    r2, 0                 ; varargs
+```
+
+(The leading space in `%winds` and `%rewind!` is the prelude's private-namespace alias.) `CAPTURECC` captures the continuation of `call/cc`'s own call, copying the stack below `call/cc`'s frame, so invoking it later behaves as if `call/cc` returned there. The user's procedure never sees that continuation: it is handed `p0`, a wrapper that carries the `never_returns` flag. Inside the lambda, `(k 10)` is in tail position, so it is a `TAILCALL` of the wrapper, which discards the stack, runs the wind thunks the jump crosses (`%rewind!`, none here), then spreads its arguments into a call of the real continuation. The VM recognizes that callee as a continuation, restores the snapshot, and delivers 10 as `call/cc`'s result to the `MOVE`, then `ADDI`. Result: 11.
 
 ---
 

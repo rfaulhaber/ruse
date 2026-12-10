@@ -2,9 +2,11 @@
 //!
 //! The three worked examples are the spec §6 compilations, *derived* rather than
 //! transcribed — the spec's own listings were schematic (constants in register operands,
-//! approximate offsets) and are amended to match what this file freezes. Everything here
-//! passes the verifier first, so the snapshots only ever show well-formed code; the
-//! robustness listings at the bottom show how malformed input prints without verifying it.
+//! approximate offsets) and are amended to match what this file freezes. §6.2 and §6.3 are
+//! the compiler's own output for their sources, assembled by hand so the printing surface
+//! is frozen without a VM. Everything here passes the verifier first, so the snapshots only
+//! ever show well-formed code; the robustness listings at the bottom show how malformed
+//! input prints without verifying it.
 //!
 //! Tests assert on disassembly text and never on raw instruction words, so renumbering the
 //! opcode byte table is a snapshot review, not a test rewrite (frozen decision, see
@@ -72,30 +74,43 @@ fn spec_6_1_factorial() {
 ///     (lambda () (set! n (+ n 1)) n)))
 /// ```
 ///
-/// The capture is described by the child's `UpvalDesc` table (`u0 <- parent local r0`),
-/// not by pseudo-instructions after `CLOSURE`; `CLOSEUPVALS 0` moves `n` into its heap
-/// cell when `make-counter` returns, which is what makes two counters independent.
+/// This is what the compiler emits for `make-counter`'s body. `n` is assigned, so it lives
+/// in a heap cell: the parent makes the cell with `%make-cell` (native 102), and the closure
+/// captures the register that holds it, reading and writing it through `%cell-ref` (103) and
+/// `%cell-set!` (104). That register is never rewritten, so no `CLOSEUPVALS` and no
+/// `SETUPVAL` is needed. The capture is still described by the child's `UpvalDesc` table
+/// (`u0 <- parent local r1`), not by pseudo-instructions after `CLOSURE`, and the cell is
+/// what makes two counters independent.
 fn make_counter() -> Proto {
     let inner = Proto {
-        max_window: 1,
-        upvals: vec![UpvalDesc::ParentLocal(0)],
+        max_window: 8,
+        upvals: vec![UpvalDesc::ParentLocal(1)],
         code: vec![
-            Insn::iabc(Op::GetUpval, 0, 0, 0), // r0 := n
-            Insn::iabc(Op::AddI, 0, 0, 1),     // r0 := n + 1
-            Insn::iabc(Op::SetUpval, 0, 0, 0), // n := r0, through the shared cell
+            Insn::iabc(Op::GetUpval, 3, 0, 0),   // r3 := the cell
+            Insn::iabc(Op::GetUpval, 7, 0, 0),   // r7 := the cell
+            Insn::iabc(Op::PrimCall, 6, 2, 103), // r6 := (%cell-ref r7)
+            Insn::iabc(Op::Move, 5, 6, 0),       // r5 := n
+            Insn::iabc(Op::AddI, 4, 5, 1),       // r4 := n + 1
+            Insn::iabc(Op::PrimCall, 2, 3, 104), // (%cell-set! r3 r4)
+            Insn::iabx(Op::LoadImm, 1, 1),       // the set!'s value, unused
+            Insn::iabc(Op::GetUpval, 2, 0, 0),   // r2 := the cell
+            Insn::iabc(Op::PrimCall, 1, 2, 103), // r1 := (%cell-ref r2)
+            Insn::iabc(Op::Move, 0, 1, 0),       // r0 := n
             Insn::iabc(Op::Return1, 0, 0, 0),
         ],
         ..Proto::default()
     };
     Proto {
         name: Some("make-counter".to_string()),
-        max_window: 2,
+        max_window: 4,
         protos: vec![Rc::new(inner)],
         code: vec![
-            Insn::iasbx(Op::LoadI, 0, 0),         // r0 := n := 0
-            Insn::iabx(Op::Closure, 1, 0),        // r1 := closure over p0
-            Insn::iabc(Op::CloseUpvals, 0, 0, 0), // n escapes: close it into its cell
-            Insn::iabc(Op::Return1, 1, 0, 0),
+            Insn::iasbx(Op::LoadI, 1, 0),        // r1 := 0
+            Insn::iabc(Op::Move, 3, 1, 0),       // r3 := 0, the cell's initial value
+            Insn::iabc(Op::PrimCall, 2, 2, 102), // r2 := (%make-cell r3)
+            Insn::iabc(Op::Move, 1, 2, 0),       // n := the cell
+            Insn::iabx(Op::Closure, 0, 0),       // r0 := closure over p0
+            Insn::iabc(Op::Return1, 0, 0, 0),
         ],
         ..Proto::default()
     }
@@ -115,28 +130,33 @@ fn spec_6_2_make_counter() {
 /// (+ 1 (call/cc (lambda (k) (k 10))))
 /// ```
 ///
-/// `CAPTURECC` writes the continuation straight into the call's argument slot, and inside
-/// the lambda `(k 10)` is in tail position, so invoking the continuation is a `TAILCALL`
-/// of an ordinary callable.
-fn call_cc_escape() -> Proto {
+/// This is what the compiler emits. `call/cc` is the prelude's procedure, so user code
+/// reaches it through an ordinary global call, and `CAPTURECC` appears only in the
+/// prelude's own listing (the `compile__prelude_call_cc` snapshot). Inside the lambda
+/// `(k 10)` is in tail position, so invoking the continuation is a `TAILCALL` of an
+/// ordinary callable.
+fn call_cc_escape(heap: &mut Heap) -> Proto {
+    let k_call_cc = heap.symbol("call/cc");
     let lambda = Proto {
         nparams: 1, // r0 = k
-        max_window: 2,
+        max_window: 4,
         code: vec![
-            Insn::iasbx(Op::LoadI, 1, 10),
-            Insn::iabc(Op::TailCall, 0, 2, 0), // (k 10)
+            Insn::iabc(Op::Move, 2, 0, 0),     // r2 := k
+            Insn::iasbx(Op::LoadI, 3, 10),     // r3 := 10
+            Insn::iabc(Op::TailCall, 2, 2, 0), // (k 10)
         ],
         ..Proto::default()
     };
     Proto {
         max_window: 4,
+        consts: vec![k_call_cc],
         protos: vec![Rc::new(lambda)],
         code: vec![
-            Insn::iasbx(Op::LoadI, 1, 1),       // r1 := 1
-            Insn::iabx(Op::Closure, 2, 0),      // r2 := (lambda (k) (k 10))
-            Insn::iabc(Op::CaptureCc, 3, 0, 0), // r3 := the current continuation
-            Insn::iabc(Op::Call, 2, 2, 2),      // call the lambda with k
-            Insn::iabc(Op::Add, 0, 1, 2),       // r0 := 1 + result
+            Insn::iabx(Op::GetGlobal, 2, 0), // r2 := call/cc
+            Insn::iabx(Op::Closure, 3, 0),   // r3 := (lambda (k) (k 10))
+            Insn::iabc(Op::Call, 2, 2, 2),   // r2 := (call/cc r3)
+            Insn::iabc(Op::Move, 1, 2, 0),   // r1 := the result
+            Insn::iabc(Op::AddI, 0, 1, 1),   // r0 := the result + 1
             Insn::iabc(Op::Return1, 0, 0, 0),
         ],
         ..Proto::default()
@@ -145,8 +165,8 @@ fn call_cc_escape() -> Proto {
 
 #[test]
 fn spec_6_3_call_cc_escape() {
-    let heap = Heap::new();
-    let proto = call_cc_escape();
+    let mut heap = Heap::new();
+    let proto = call_cc_escape(&mut heap);
     assert_eq!(verify(&proto), Ok(()));
     insta::assert_snapshot!(disassemble(&heap, &proto));
 }

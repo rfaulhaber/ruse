@@ -1,10 +1,12 @@
 //! The native-function table: the `PRIMCALL` bridge, and the M3 primitive set.
 //!
 //! Decision G's three stdlib layers meet here. A primitive is a plain Rust `fn` in a
-//! per-VM table; `PRIMCALL C` indexes the table directly, and every entry is *also*
-//! installed as a global bound to a [`NativeProc`](crate::value::object::NativeProc)
-//! value, so primitives are first-class: `((if #f + *) 3 4)` works because `+` and `*`
-//! are ordinary values that `CALL` knows how to invoke framelessly.
+//! per-VM table; `PRIMCALL C` indexes the table directly for a native that returns one
+//! value, and every entry is *also* installed as a global bound to a
+//! [`NativeProc`](crate::value::object::NativeProc) value, so primitives are first-class:
+//! `((if #f + *) 3 4)` works because `+` and `*` are ordinary values that `CALL` knows how
+//! to invoke framelessly. A native that returns several values is reached only through
+//! `CALL`, whose result count shapes what it delivers.
 //!
 //! Natives run entirely between safepoints — nothing a native does can trigger a
 //! collection, so plain `Value` locals inside one are safe without pinning. (The pin

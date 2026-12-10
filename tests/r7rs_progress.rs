@@ -276,8 +276,25 @@ const SHIM: &str = "
 /// The suite ratchet, not a target — bump it when a later milestone makes more of the
 /// suite runnable, never lower it. 115 was M3's language slice; 156 is M4's (closures,
 /// derived forms, variadics, quasiquote); 333 is M5's (the numeric tower, its procedures
-/// and chibi's comparator for the inexact results).
-const MIN_PASSED: i64 = 333;
+/// and chibi's comparator for the inexact results); 400 is M7's (multiple values,
+/// continuations, `dynamic-wind`, exceptions and parameters).
+const MIN_PASSED: i64 = 400;
+
+/// The suite's failures, as an exact count rather than zero. Once an unbound variable is a
+/// catchable error, `(guard (exn (else exn)) ...)` around a call to a procedure that does
+/// not exist yet yields the unbound-variable error object instead of aborting the form, so
+/// four tests that used to be skipped now run and fail: each expects `#t` from `file-error?`
+/// or `read-error?` and gets `#f`. They clear when the missing procedures arrive, and the
+/// count must then drop with them, so a fix and a regression both force an edit here:
+///
+/// - `r7rs.scm:1811`, `open-input-file`: a file error (M9)
+/// - `r7rs.scm:2513`, `delete-file`: a file error (M9)
+/// - `r7rs.scm:1816` and `:1818`, `read` over `open-input-string`: read errors (M6, with the
+///   string ports of M9)
+///
+/// The same effect can make a catch-all `guard` pass for the wrong reason, which is why the
+/// tally stays a ratchet and not a conformance claim.
+const KNOWN_FAILED: i64 = 4;
 
 #[test]
 fn r7rs_suite_slice() {
@@ -354,9 +371,9 @@ fn r7rs_suite_slice() {
         passed >= MIN_PASSED,
         "regression: only {passed} tests passed, expected at least {MIN_PASSED}"
     );
-    // TODO(M7): two suite tests currently fail rather than skip, blocking the intended
-    // `assert_eq!(failed, 0, ...)` gate. Both are direct fallout of `call/cc`,
-    // `with-exception-handler` + `raise` and `guard` not existing yet: the handler that would
-    // set `something-went-wrong` is unreachable, so a later `test` sees its untouched initial
-    // value. Restore the failed-is-zero assertion when first-class control lands in M7.
+    assert_eq!(
+        failed, KNOWN_FAILED,
+        "the suite's failures changed: {failed} failed, {KNOWN_FAILED} known; a fix lowers \
+         KNOWN_FAILED and a regression is a bug"
+    );
 }

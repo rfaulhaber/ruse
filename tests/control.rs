@@ -1,5 +1,6 @@
-//! End-to-end tests of M7's first-class control: multiple values, and the natives that
-//! return them.
+//! End-to-end tests of M7's first-class control: multiple values, the prelude, continuations
+//! and the store, `dynamic-wind` and error-time unwinding, exceptions and `guard`, and
+//! parameters.
 
 // Integration tests are separate crates, so the crate-root `cfg_attr(test, allow(...))` in
 // the library does not reach them. Asserting with `unwrap`, and panicking with context in

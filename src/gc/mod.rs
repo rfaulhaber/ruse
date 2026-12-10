@@ -433,11 +433,12 @@ impl Heap {
     /// Write barrier: record that `container` now refers to `new`.
     ///
     /// A no-op today, because a stop-the-world collector re-marks from the roots every time
-    /// and cannot observe a mutation mid-mark. It exists so that `SETCAR`, `SETCDR`,
-    /// `VECSET`, `SETUPVAL`, `SETGLOBAL` and the `%cell-set!` native are written with the
-    /// call in place from their first line: an incremental or generational collector needs a
-    /// barrier at exactly those six sites, and retrofitting them is how collectors acquire
-    /// their subtlest bugs.
+    /// and cannot observe a mutation mid-mark. It exists so that the six stores into a heap
+    /// object are written with the call in place from their first line: `SETCAR`, `SETCDR`,
+    /// `VECSET`, `SETUPVAL` into a closed cell, the `%cell-set!` native and the closing of an
+    /// open upvalue. An incremental or generational collector needs a barrier at exactly
+    /// those sites, and retrofitting them is how collectors acquire their subtlest bugs.
+    /// `SETGLOBAL` has none: the global table is part of the root set, not a heap object.
     #[inline]
     pub fn wb(&mut self, container: Value, new: Value) {
         let _ = (container, new);
