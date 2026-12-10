@@ -1886,7 +1886,8 @@ mod tests {
     }
 
     /// `RAISE` calls the closures the prelude boot stored, not whatever the public names are
-    /// bound to now.
+    /// bound to now, and `B` picks between them: only the non-continuable `raise` treats a
+    /// handler that returns as an error.
     #[test]
     fn raise_enters_the_boot_procedures() {
         let mut vm = quiet_vm();
@@ -1914,6 +1915,19 @@ mod tests {
             max_window: 3,
             ..Proto::default()
         });
+        let returning = Rc::new(Proto {
+            code: vec![
+                Insn::iabx(Op::LoadK, 0, 0),
+                Insn::iasbx(Op::HandlerPush, 0, 0),
+                Insn::iasbx(Op::LoadI, 1, 21),
+                Insn::iabc(Op::Raise, 1, 0, 0),
+                Insn::iabc(Op::HandlerPop, 0, 0, 0),
+                Insn::iabc(Op::Return1, 1, 0, 0),
+            ],
+            consts: vec![handler],
+            max_window: 3,
+            ..Proto::default()
+        });
         let check = |vm: &mut Vm| {
             let err = vm.execute(Rc::clone(&uncaught)).unwrap_err();
             assert_eq!(
@@ -1924,6 +1938,12 @@ mod tests {
             );
             let v = vm.execute(Rc::clone(&continuable)).unwrap();
             assert_eq!(v.as_fixnum(), Some(42));
+            let err = vm.execute(Rc::clone(&returning)).unwrap_err();
+            assert!(
+                matches!(&err.kind, VmErrorKind::Uncaught { description }
+                    if description.contains("handler returned")),
+                "{err}"
+            );
         };
         check(&mut vm);
         eval(&mut vm, "(define (raise x) 'hijacked)");
@@ -2605,6 +2625,75 @@ mod tests {
         assert_eq!(written(&vm, v), "(1 2 3)");
     }
 
+    /// The block outruns both the chunk's window and the discarded callee's, and every value
+    /// still arrives, through `CALL` and through `TAILCALL` alike.
+    #[test]
+    fn a_discard_takes_an_open_block_longer_than_the_callees_window() {
+        let mut vm = Vm::bare();
+        vm.eval_prelude_str("(define (nr-rest . xs) (%never-returns) xs)")
+            .unwrap();
+        let nr_rest = vm.global("nr-rest").unwrap();
+        let items: Vec<i64> = (1..=30).collect();
+        let list = fixnum_list(&mut vm, &items);
+        let want = format!(
+            "({})",
+            items
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let via_call = [
+            Insn::iabc(Op::Call, 0, 0, 2),
+            Insn::iabc(Op::Return1, 0, 0, 0),
+        ];
+        let via_tailcall = [Insn::iabc(Op::TailCall, 0, 0, 0)];
+        for rest in [&via_call[..], &via_tailcall[..]] {
+            let v = vm.execute(apply_over(nr_rest, list, 2, rest)).unwrap();
+            assert_eq!(written(&vm, v), want);
+        }
+    }
+
+    /// A discarding procedure's values end the evaluation as any bottom frame's do: all of
+    /// them, or none.
+    #[test]
+    fn a_never_returning_procedure_yields_its_values_to_the_bottom_frame() {
+        let mut vm = Vm::bare();
+        vm.eval_prelude_str("(define (nr-two) (%never-returns) (values 1 2))")
+            .unwrap();
+        vm.eval_prelude_str("(define (nr-none) (%never-returns) (values))")
+            .unwrap();
+        // Each is called with work still pending, which the discard throws away.
+        eval(&mut vm, "(+ 1 (nr-two))");
+        assert_eq!(fixnums(vm.last_values()), [1, 2]);
+        eval(&mut vm, "(+ 1 (nr-none))");
+        assert!(vm.last_values().is_empty());
+    }
+
+    /// A never-returning procedure enters as the bottom frame, so the frame limit has nothing
+    /// to refuse, even when the caller sits in the last frame the limit allows.
+    #[test]
+    fn a_never_returning_call_is_exempt_from_the_frame_limit() {
+        let mut vm = Vm::bare();
+        vm.eval_prelude_str("(define (nr-id x) (%never-returns) x)")
+            .unwrap();
+        vm.set_frame_limit(8);
+        eval(
+            &mut vm,
+            "(define (down n) (if (= n 0) (+ 1 (nr-id 7)) (+ 1 (down (- n 1)))))",
+        );
+        // The top-level call is a tail call, so the chunk's frame is reused: depth 7 puts the
+        // last `down` in the eighth and last frame, and depth 8 overflows on its own.
+        for depth in 0..=7 {
+            let v = eval(&mut vm, &format!("(down {depth})"));
+            assert_eq!(v.as_fixnum(), Some(7), "depth {depth}");
+        }
+        let Err(error::RuseError::Vm(e)) = vm.eval_str("(down 8)") else {
+            panic!("expected a VM error");
+        };
+        assert!(matches!(e.kind, VmErrorKind::StackOverflow { limit: 8 }));
+    }
+
     #[test]
     fn a_never_returning_procedure_checks_its_arity_before_discarding() {
         let mut vm = Vm::bare();
@@ -2723,6 +2812,29 @@ mod tests {
         assert!(matches!(e.kind, VmErrorKind::WrongType { op: "car", .. }));
         assert!(vm.state.winds.is_null());
         assert_eq!(eval(&mut vm, "(+ 1 1)").as_fixnum(), Some(2));
+    }
+
+    /// `dead_winds` names the wind list only while an unwinding run is under way: whichever
+    /// way a dead evaluation's `after` thunks end, nothing of it is left once `execute` returns.
+    #[test]
+    fn error_time_unwinding_leaves_no_dead_winds_behind() {
+        let mut vm = quiet_vm();
+        eval(&mut vm, "(define k #f)");
+        eval(&mut vm, "(+ 1 (call/cc (lambda (c) (set! k c) 1)))");
+        for src in [
+            "(dynamic-wind (lambda () #f) (lambda () (car '())) (lambda () #f))",
+            // An `after` thunk that fails: the next run takes up the remaining records.
+            "(dynamic-wind (lambda () #f)
+               (lambda () (dynamic-wind (lambda () #f) (lambda () (car '()))
+                                        (lambda () (vector-ref (make-vector 1 0) 5))))
+               (lambda () #f))",
+            // An `after` thunk that leaves through a continuation of an earlier evaluation.
+            "(dynamic-wind (lambda () #f) (lambda () (car '())) (lambda () (k 5)))",
+        ] {
+            assert!(vm.eval_str(src).is_err(), "{src}");
+            assert!(vm.state.dead_winds.is_null(), "{src}");
+            assert!(vm.state.winds.is_null(), "{src}");
+        }
     }
 
     /// With no boot-time `raise` or `%unwind-all`, nothing is offered to handlers and nothing

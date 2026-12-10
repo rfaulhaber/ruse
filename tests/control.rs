@@ -340,6 +340,14 @@ fn a_values_count_mismatch_names_the_form() {
     }
 }
 
+/// A single-variable binding takes its init's value as `let` does, and the delivery table
+/// gives a context that wants one value the unspecified value when it receives none.
+#[test]
+fn a_single_variable_binding_given_no_values_is_unspecified() {
+    let mut vm = vm();
+    assert!(eval(&mut vm, "(let-values (((a) (values))) a)").is_unspecified());
+}
+
 #[test]
 fn the_let_values_family_is_proof_against_user_redefinitions() {
     let mut vm = vm();
@@ -442,15 +450,26 @@ fn continuations_escape_and_reenter() {
             "(1 2)",
         ),
         ("((lambda () (call/cc (lambda (k) (k 1 2))) 'ok))", "ok"),
+        ("(begin (call/cc (lambda (k) (k 1 2))) 'ok)", "ok"),
     ] {
         assert_eq!(show(&mut vm, src), want, "{src}");
     }
+    // The count is wrong at the `call/cc` form, the call site the continuation returns to.
+    let src = "(+ 1 (call/cc (lambda (k) (k 1 2))))";
+    let RuseError::Vm(e) = eval_err(&mut vm, src) else {
+        panic!("not a VM error")
+    };
     assert_eq!(
-        vm_kind(&eval_err(&mut vm, "(+ 1 (call/cc (lambda (k) (k 1 2))))")),
-        &VmErrorKind::WrongValueCount {
+        e.kind,
+        VmErrorKind::WrongValueCount {
             expected: 1,
             got: 2
         }
+    );
+    let form = "(call/cc (lambda (k) (k 1 2)))";
+    assert_eq!(
+        e.span.map(|s| (s.offset(), s.len())),
+        Some((src.find(form).unwrap(), form.len()))
     );
 }
 
@@ -711,6 +730,34 @@ fn a_failed_evaluation_leaves_no_values_even_when_unwinding_finishes_another() {
     ));
     assert!(vm.last_values().is_empty());
     assert_eq!(show(&mut vm, "(+ 1 1)"), "2");
+}
+
+/// `%unwind-all` returns no values, so a continuation captured in an `after` thunk during
+/// error-time unwinding finishes that unwinding when a later evaluation re-enters it, and
+/// that evaluation yields nothing of the dead one.
+#[test]
+fn reentering_a_continuation_captured_during_unwinding_yields_no_values() {
+    let mut vm = vm();
+    eval(&mut vm, NOTE);
+    eval(&mut vm, "(define ku #f)");
+    let e = eval_err(
+        &mut vm,
+        "(dynamic-wind (lambda () (note 'in1))
+           (lambda () (dynamic-wind (lambda () (note 'in2))
+                        (lambda () (car '()))
+                        (lambda () (call/cc (lambda (k) (set! ku k))) (note 'out2))))
+           (lambda () (note 'out1)))",
+    );
+    assert!(matches!(
+        vm_kind(&e),
+        VmErrorKind::WrongType { op: "car", .. }
+    ));
+    assert_eq!(show(&mut vm, "(reverse log)"), "(in1 in2 out2 out1)");
+    eval(&mut vm, "(set! log '())");
+    eval(&mut vm, "(ku 'again)");
+    assert!(vm.last_values().is_empty());
+    // Re-entry rewinds into the outer extent, finishes the interrupted thunk, then leaves it.
+    assert_eq!(show(&mut vm, "(reverse log)"), "(in1 out2 out1)");
 }
 
 #[test]
@@ -1349,6 +1396,34 @@ fn parameters_bind_convert_and_restore() {
             .contains("invalid radix")
     );
     assert_eq!(show(&mut vm, "(radix)"), "10");
+}
+
+#[test]
+fn a_parameterize_that_fails_part_way_changes_nothing() {
+    let mut vm = vm();
+    eval(&mut vm, "(define p (make-parameter 10))");
+    eval(
+        &mut vm,
+        "(define radix (make-parameter 10 (lambda (x) (if (and (exact-integer? x) (<= 2 x 16)) x (error \"invalid radix\")))))",
+    );
+    // A binding whose parameter is not a procedure fails after an earlier one was converted.
+    eval_err(&mut vm, "(parameterize ((p 99) (5 1)) 'x)");
+    assert_eq!(show(&mut vm, "(p)"), "10");
+    assert!(
+        eval_err(&mut vm, "(parameterize ((p 1) (radix 99)) 'x)")
+            .to_string()
+            .contains("invalid radix")
+    );
+    assert_eq!(show(&mut vm, "(p)"), "10");
+    // A body returning several values passes them all through the restore.
+    assert_eq!(
+        show(
+            &mut vm,
+            "(call-with-values (lambda () (parameterize ((p 3)) (values 1 2))) list)"
+        ),
+        "(1 2)"
+    );
+    assert_eq!(show(&mut vm, "(p)"), "10");
 }
 
 #[test]

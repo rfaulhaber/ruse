@@ -394,6 +394,20 @@ fn boxed_variables_behave_like_variables() {
             "(letrec* ((x (list (lambda () x)))) (eq? x ((car x))))",
             "#t",
         ),
+        // An assigned variable reached through more than one level of closure.
+        (
+            "(let ((n 0)) (define (outer) (lambda () (set! n (+ n 1)) n)) (let ((inc (outer))) (inc) (inc)) n)",
+            "2",
+        ),
+        (
+            "((lambda (x) ((lambda () ((lambda () (set! x (* x 2)))))) x) 21)",
+            "42",
+        ),
+        // A `do` variable assigned in the body is a fresh box per iteration.
+        (
+            "(do ((i 0 (+ i 1)) (acc '() (cons (lambda () i) acc))) ((>= i 6) (map (lambda (p) (p)) acc)) (set! i (+ i 1)))",
+            "(5 3 1)",
+        ),
         // The let-values family binds through lambdas and hidden bindings of its own.
         (
             "(let-values (((a b) (values 1 2))) (set! a 10) (+ a b))",

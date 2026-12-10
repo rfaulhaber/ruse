@@ -993,6 +993,16 @@ mod tests {
                 consumer: 2
             }
         );
+        // An APPLY's block begins at its list register, r1 here, so the same consumer is
+        // misplaced for it as well.
+        let p = open_proto(vec![Insn::iabc(Op::Apply, 0, 2, 0), tail_call(1, 0)]);
+        assert_eq!(
+            kind_of(&p),
+            VerifyErrorKind::OpenBlockMisplaced {
+                producer: 1,
+                consumer: 2
+            }
+        );
     }
 
     #[test]
