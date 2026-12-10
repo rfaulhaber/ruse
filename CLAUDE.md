@@ -21,10 +21,7 @@ Standard Cargo layout — sources live in `src/`:
   - `src/value/layout.rs` - **The memory map.** Every NaN-box mask, tag constant and heap-object
     field offset is defined here exactly once, with `const` assertions enforcing the layout
   - `src/value/mod.rs` - `Value`, the NaN-boxed 64-bit word
-  - `src/value/object.rs` - The `repr(C)` heap objects (including `Closure`, `Ratnum`,
-    `Compnum`, and M7's `Continuation`, a copy of the stack below its capturing frame, and
-    `ErrorObject`, a message, irritants and a kind, plus the original `VmError` for a VM
-    fault) and the `HeapObject` trait
+  - `src/value/object.rs` - The `repr(C)` heap objects (including `Closure`, `Ratnum`, `Compnum`, and M7's `Continuation`, a copy of the stack below its capturing frame, and `ErrorObject`, a message, irritants and a kind, plus the original `VmError` for a VM fault) and the `HeapObject` trait
 - `src/num/` - The numeric tower (M5): `Num`, heap-free, so the lexer, printer and runtime
   all call the one implementation
   - `src/num/mod.rs` - `Num` (five crate-typed variants), its canonicalising constructors,
@@ -51,10 +48,7 @@ Standard Cargo layout — sources live in `src/`:
   - `src/bytecode/verify.rs` - The load-time verifier; everything the VM will trust is
     checked here once
 - `src/vm/` - The register VM (M3)
-  - `src/vm/mod.rs` - `Vm`: the flat register file, `Frame` stack, `match`-dispatch loop,
-    calling convention (`CALL`/`TAILCALL`/`RETURN`), the delivery routine and open top,
-    native invocation, continuation capture and invocation, error-time unwinding, and the
-    `eval_str`/`eval_expr`/`execute` public API
+  - `src/vm/mod.rs` - `Vm`: the flat register file, `Frame` stack, `match`-dispatch loop, calling convention (`CALL`/`TAILCALL`/`RETURN`), the delivery routine and open top, native invocation, continuation capture and invocation, error-time unwinding, and the `eval_str`/`eval_expr`/`execute` public API
   - `src/vm/error.rs` - `VmError`/`VmErrorKind` (typed, miette-rendering, span-carrying)
     and the `RuseError` umbrella
   - `src/vm/globals.rs` - `Globals`: the append-only stable-slot global table, plus the
@@ -66,55 +60,30 @@ Standard Cargo layout — sources live in `src/`:
   - `src/rt/arith.rs` - The arithmetic and comparison opcodes: a fixnum fast path in front
     of the tower, with `unbox`/`unary`/`binary` carrying everything else through `Num`
     (unbox, compute, box via `Heap::number`)
-  - `src/rt/numeric.rs` - The 56 R7RS §6.2.6 numeric natives (predicates, division family,
-    rounding, transcendentals, conversions), each a thin shell over `Num`, and the three
-    that return two values (`floor/`, `truncate/`, `exact-integer-sqrt`)
+  - `src/rt/numeric.rs` - The 56 R7RS §6.2.6 numeric natives (predicates, division family, rounding, transcendentals, conversions), each a thin shell over `Num`, and the three that return two values (`floor/`, `truncate/`, `exact-integer-sqrt`)
   - `src/rt/pairs.rs`, `src/rt/vectors.rs` - Pair and vector opcode semantics
   - `src/rt/equal.rs` - `eqv?` and the worklist-driven non-cyclic `equal?`
   - `src/rt/write.rs` - The printer: `display`/`write` styles, worklist-driven
-  - `src/rt/dynamic.rs` - The wind and handler lists' natives and opcode semantics
-    (`WINDPUSH`/`WINDPOP`/`HANDLERPUSH`/`HANDLERPOP`, the `%winds` family)
-  - `src/rt/errors.rs` - Error objects: construction from a `VmError`, the accessors,
-    `%uncaught`, and what an uncaught object says
-  - `src/rt/prims.rs` - The `PRIMCALL` native-function table (`PrimTable`, `NativeCtx`)
-    and the core primitive set, each also installed as a `NativeProc` global under its
-    reserved alias and, unless `%`-named, its public name; the numeric natives follow it in
-    the table, then the many-valued ones, the list natives, the cell natives and the
-    dynamic-state natives. A native is `NativeImpl::One` or `NativeImpl::Many`
-- `src/prelude.scm` - The Scheme half of the runtime (M7): `call-with-values`, `apply`,
-  `map`, `for-each`, `call/cc`, `dynamic-wind`, `with-exception-handler`, `raise`,
-  `raise-continuable`, `error` and `make-parameter`, compiled in prelude mode into a
-  private namespace when a `Vm` is built
+  - `src/rt/dynamic.rs` - The wind and handler lists' natives and opcode semantics (`WINDPUSH`/`WINDPOP`/`HANDLERPUSH`/`HANDLERPOP`, the `%winds` family)
+  - `src/rt/errors.rs` - Error objects: construction from a `VmError`, the accessors, `%uncaught`, and what an uncaught object says
+  - `src/rt/prims.rs` - The `PRIMCALL` native-function table (`PrimTable`, `NativeCtx`) and the core primitive set, each also installed as a `NativeProc` global under its reserved alias and, unless `%`-named, its public name; the numeric natives follow it in the table, then the many-valued ones, the list natives, the cell natives and the dynamic-state natives. A native is `NativeImpl::One` or `NativeImpl::Many`
+- `src/prelude.scm` - The Scheme half of the runtime (M7): `call-with-values`, `apply`, `map`, `for-each`, `call/cc`, `dynamic-wind`, `with-exception-handler`, `raise`, `raise-continuable`, `error` and `make-parameter`, compiled in prelude mode into a private namespace when a `Vm` is built
 - `src/compiler/` - The M3 compiler (decision C: no CPS, no ANF)
-  - `src/compiler/ir.rs` - Lowering `Expr` → typed Core IR; owns syntax, form arities, and
-    keyword shadowing (a lexical binding hides a special form), including the `guard`,
-    `parameterize` and `let-values` lowerings over the prelude's aliases
-  - `src/compiler/boxing.rs` - The pass between lowering and codegen that decides which
-    variables live in heap cells (assigned, or a `letrec`-family binding captured before
-    it is initialized)
-  - `src/compiler/emit.rs` - Destination-register + mode codegen (a value, an effect or a
-    tail, three ways) over a Lua-style `Func` register allocator; primitive inlining,
-    `ADDI` peephole, jump patching
+  - `src/compiler/ir.rs` - Lowering `Expr` → typed Core IR; owns syntax, form arities, and keyword shadowing (a lexical binding hides a special form), including the `guard`, `parameterize` and `let-values` lowerings over the prelude's aliases
+  - `src/compiler/boxing.rs` - The pass between lowering and codegen that decides which variables live in heap cells (assigned, or a `letrec`-family binding captured before it is initialized)
+  - `src/compiler/emit.rs` - Destination-register + mode codegen (a value, an effect or a tail, three ways) over a Lua-style `Func` register allocator; primitive inlining, `ADDI` peephole, jump patching
 - `src/disasm.rs` - The disassembler; its text output is the frozen test surface for all
   bytecode (tests snapshot it and never assert on raw bytes)
 - `src/cli.rs` - clap-derived argument parser
 - `src/repl.rs` - The REPL: parse → eval → `write` each form's value
 - `tests/gc_drop.rs` - Global-allocator proof that sweeping runs `Drop`, not just `dealloc`
-- `tests/disasm.rs` - `insta` snapshots of the spec §6 compilations (§6.2 and §6.3 are the
-  compiler's own output, assembled by hand) plus all-opcode and malformed-input listings
-  (snapshots in `tests/snapshots/`)
-- `tests/compile.rs` - `insta` snapshots of *compiler* output and of the prelude's control
-  procedures, as disassembly text
+- `tests/disasm.rs` - `insta` snapshots of the spec §6 compilations (§6.2 and §6.3 are the compiler's own output, assembled by hand) plus all-opcode and malformed-input listings (snapshots in `tests/snapshots/`)
+- `tests/compile.rs` - `insta` snapshots of *compiler* output and of the prelude's control procedures, as disassembly text
 - `tests/eval.rs` - End-to-end tests: the M3 exit criteria in executable form (constant
   frame-depth tail calls, bignum promotion, safepoint survival, typed errors)
-- `tests/control.rs` - End-to-end tests of M7: multiple values, continuations and the
-  store, `dynamic-wind` and error-time unwinding, exceptions and `guard`, parameters, and
-  stack overflow as a catchable error
+- `tests/control.rs` - End-to-end tests of M7: multiple values, continuations and the store, `dynamic-wind` and error-time unwinding, exceptions and `guard`, parameters, and stack overflow as a catchable error
 - `tests/support/` - Helpers the integration test crates share
-- `tests/r7rs_progress.rs` - The incremental, error-tolerant conformance driver over the
-  suite: splits top-level forms textually, evaluates what compiles, tallies a score, and
-  gates on both a passing floor (`MIN_PASSED`) and an exact count of known failures
-  (`KNOWN_FAILED`)
+- `tests/r7rs_progress.rs` - The incremental, error-tolerant conformance driver over the suite: splits top-level forms textually, evaluates what compiles, tallies a score, and gates on both a passing floor (`MIN_PASSED`) and an exact count of known failures (`KNOWN_FAILED`)
 - `tests/chibi_diff.rs` - The non-gating proptest differential of the numeric tower against
   `chibi-scheme`; its `DIVERGENCES` table records where chibi is wrong or extends R7RS
 - `tests/r7rs_suite/r7rs.scm` - R7RS compliance test suite (driven by `r7rs_progress`)
@@ -123,36 +92,7 @@ Standard Cargo layout — sources live in `src/`:
 
 ### Current status
 
-M0–M5 and M7 are done: source text goes reader → compiler → verifier → dispatch loop →
-value, end to end, with real closures, the full numeric tower and first-class control. The
-language slice is `lambda` (fixed, rest-only and dotted parameter lists), `define`
-(top-level and internal-as-`letrec*`), `if`, `quote`, `quasiquote` with depth tracking,
-`set!` (locals, captures and globals), `begin`, the whole `let` family
-(`let`/`let*`/`letrec`/`letrec*`/named `let`/`do`, and `let-values`/`let*-values`/
-`define-values` in every formals shape), `and`/`or`/`when`/`unless`/`cond`/`case`, and
-117 natives in the `PRIMCALL` table (107 under public names; the 10 `%`-named ones are the
-prelude's). Upvalues are Lua-style open→closed cells (`src/value/object.rs::UpvalueCell`,
-the VM's open list in `src/vm/mod.rs`); `TAILCALL` reuses frames *and* closes the reused
-frame's cells first, so tail recursion — named-`let` and `do` loops included — runs in
-constant space with per-iteration captures independent. Fixnum overflow promotes to
-bignums, and collections happen only at the dispatch loop's safepoint with the frame
-windows, the open-upvalue list, the open block and the wind and handler lists as the root
-set. M5 adds the tower in `src/num/`: bignums, reduced rationals, flonums with ±inf/NaN,
-and exact and inexact complex numbers, read through the whole §7.1.1 literal grammar
-(radix and exactness prefixes, rationals, decimals, polar and rectangular complex),
-computed with exact/inexact contagion and printed in radix 2, 8, 10 or 16 (inexact
-numbers in radix 10 only); the 56 numeric natives cover R7RS §6.2.6, with `floor/`,
-`truncate/` and `exact-integer-sqrt` returning two values since M7. M7 adds multiple
-values (`values`, `call-with-values`, `apply`), re-entrant `call/cc`, `dynamic-wind`, the
-R7RS exception system (`with-exception-handler`, `raise`, `raise-continuable`, `guard`,
-`error` and the error-object procedures, with the VM's own errors catchable, stack overflow
-included) and `make-parameter`/`parameterize`, plus `map`, `for-each`, `length`,
-`reverse`, `cadr`, `cddr` and `assq`. Still to come: reader breadth (M6), hygienic macros
-and libraries (M8), stdlib/ports/conformance (M9). Four opcodes still execute as typed
-`Unimplemented` errors, never `unreachable!`: `JMPIDX`, `CADR`, `TYPEP` and `GETLOCALN`.
-The suite driver reports 400 passing and 4 failing tests; the four failures are known and
-gated exactly. The goal is a bytecode-compiled R7RS implementation targeting the register
-VM described in `ruse-bytecode-spec.md`.
+M0–M5 and M7 are done: source text goes reader → compiler → verifier → dispatch loop → value, end to end, with real closures, the full numeric tower and first-class control. The language slice is `lambda` (fixed, rest-only and dotted parameter lists), `define` (top-level and internal-as-`letrec*`), `if`, `quote`, `quasiquote` with depth tracking, `set!` (locals, captures and globals), `begin`, the whole `let` family (`let`/`let*`/`letrec`/`letrec*`/named `let`/`do`, and `let-values`/`let*-values`/ `define-values` in every formals shape), `and`/`or`/`when`/`unless`/`cond`/`case`, and 117 natives in the `PRIMCALL` table (107 under public names; the 10 `%`-named ones are the prelude's). Upvalues are Lua-style open→closed cells (`src/value/object.rs::UpvalueCell`, the VM's open list in `src/vm/mod.rs`); `TAILCALL` reuses frames *and* closes the reused frame's cells first, so tail recursion — named-`let` and `do` loops included — runs in constant space with per-iteration captures independent. Fixnum overflow promotes to bignums, and collections happen only at the dispatch loop's safepoint with the frame windows, the open-upvalue list, the open block and the wind and handler lists as the root set. M5 adds the tower in `src/num/`: bignums, reduced rationals, flonums with ±inf/NaN, and exact and inexact complex numbers, read through the whole §7.1.1 literal grammar (radix and exactness prefixes, rationals, decimals, polar and rectangular complex), computed with exact/inexact contagion and printed in radix 2, 8, 10 or 16 (inexact numbers in radix 10 only); the 56 numeric natives cover R7RS §6.2.6, with `floor/`, `truncate/` and `exact-integer-sqrt` returning two values since M7. M7 adds multiple values (`values`, `call-with-values`, `apply`), re-entrant `call/cc`, `dynamic-wind`, the R7RS exception system (`with-exception-handler`, `raise`, `raise-continuable`, `guard`, `error` and the error-object procedures, with the VM's own errors catchable, stack overflow included) and `make-parameter`/`parameterize`, plus `map`, `for-each`, `length`, `reverse`, `cadr`, `cddr` and `assq`. Still to come: reader breadth (M6), hygienic macros and libraries (M8), stdlib/ports/conformance (M9). Four opcodes still execute as typed `Unimplemented` errors, never `unreachable!`: `JMPIDX`, `CADR`, `TYPEP` and `GETLOCALN`. The suite driver reports 400 passing and 4 failing tests; the four failures are known and gated exactly. The goal is a bytecode-compiled R7RS implementation targeting the register VM described in `ruse-bytecode-spec.md`.
 
 ### Bytecode invariants (M2)
 
@@ -183,16 +123,7 @@ VM described in `ruse-bytecode-spec.md`.
   `Vec::set_len` shape). The VM's one safepoint (`src/vm/roots.rs`) is its one caller
   inside the interpreter; the contract is that every `Value` read afterwards was
   reachable from the roots, the interner, or the pin stack at the moment of the call.
-- **Register windows are complete root sets by construction.** Every register in a
-  frame's `[base, base + max_window)` is cleared to `undefined` at frame entry (a frame a
-  continuation reinstates takes its registers from the snapshot, which held only words
-  live when it was taken, the rest `undefined`), so the root walk traces whole windows
-  blindly; stale words from popped deeper frames sit only above every live window,
-  unreported and unread. The one thing that can lie past a window is an open block: while
-  `VmState::open_top` is set the top frame's range grows to cover it, because a block
-  (`(apply + big-list)`) can outgrow the window and a safepoint sits between the
-  instruction that leaves it and the one that takes it. Collections happen only at the
-  dispatch-loop safepoint; natives run entirely between safepoints and cannot trigger one.
+- **Register windows are complete root sets by construction.** Every register in a frame's `[base, base + max_window)` is cleared to `undefined` at frame entry (a frame a continuation reinstates takes its registers from the snapshot, which held only words live when it was taken, the rest `undefined`), so the root walk traces whole windows blindly; stale words from popped deeper frames sit only above every live window, unreported and unread. The one thing that can lie past a window is an open block: while `VmState::open_top` is set the top frame's range grows to cover it, because a block (`(apply + big-list)`) can outgrow the window and a safepoint sits between the instruction that leaves it and the one that takes it. Collections happen only at the dispatch-loop safepoint; natives run entirely between safepoints and cannot trigger one.
 - **Opcode semantics live in `src/rt/`, not in match arms** (habit 2). Dispatch arms
   decode operands, call one `rt::` function, and store the result — nothing more.
 - **The dispatch loop never holds a `&mut` slice across a call**: registers are read out
@@ -205,12 +136,7 @@ VM described in `ruse-bytecode-spec.md`.
   licence for every later-compiled form; snapshot `plus_redefined` pins this. So the
   revocation sequences *inside* a top-level `begin` too (R7RS §5.1), `Vm::eval_expr`
   splices one into separate compilation units before compiling.
-- **A `NativeProc` heap value names an entry in the per-VM `PrimTable`** — the table owns
-  the function pointer and arity, the object just points. `CALL`/`TAILCALL` invoke
-  natives framelessly; `PRIMCALL C` indexes the same table, with the index checked at
-  execution time (the verifier has no VM to check it against), and delivers exactly one
-  value, so a native that returns several (`NativeImpl::Many`) is never `PRIMCALL`-inlined.
-  Table order is not frozen while nothing serializes bytecode.
+- **A `NativeProc` heap value names an entry in the per-VM `PrimTable`** — the table owns the function pointer and arity, the object just points. `CALL`/`TAILCALL` invoke natives framelessly; `PRIMCALL C` indexes the same table, with the index checked at execution time (the verifier has no VM to check it against), and delivers exactly one value, so a native that returns several (`NativeImpl::Many`) is never `PRIMCALL`-inlined. Table order is not frozen while nothing serializes bytecode.
 - **Errors are values**: every failure path in the VM, the runtime and the natives is a
   typed `VmErrorKind` (spans attached from `Proto.spans` at the faulting instruction).
   A numeric failure is `DivisionByZero` (an exact zero divisor of `/`, or a zero divisor of
@@ -227,18 +153,8 @@ VM described in `ruse-bytecode-spec.md`.
   open; closing copies the register's value in and clears it. The VM's open list
   (`VmState::open_upvals`) maps index → cell and **is part of the root set**: a cell must
   outlive every closure sharing it, because closing writes to it.
-- **Every close point is covered**: explicit `CLOSEUPVALS`/closing `JMP` (emitted only
-  where a captured scope falls through non-tail), `RETURN`/`RETURN1` and `TAILCALL`
-  (before the argument slide) for frame exit, a never-returning discard and a
-  continuation invocation (each closes everything before the stack is replaced), and
-  `Vm::execute`'s teardown for error unwinds. No open cell may ever survive its
-  register's extent — that is the use-after-free the design exists to prevent.
-- **The letrec\* black hole is `undefined` in a cell.** A boxed `letrec`-family binding
-  holds `undefined` from scope entry and `%cell-ref` errors as `UninitializedVariable` on
-  it; an unboxed one is never captured before it is initialized, and `GETUPVAL` refusing
-  `undefined` is the backstop. The compiler statically rejects same-function forward
-  references (`PrematureReference`), so the runtime check only fires through captures.
-  The compiler does not emit `SETUPVAL`; the VM, verifier and disassembler keep it.
+- **Every close point is covered**: explicit `CLOSEUPVALS`/closing `JMP` (emitted only where a captured scope falls through non-tail), `RETURN`/`RETURN1` and `TAILCALL` (before the argument slide) for frame exit, a never-returning discard and a continuation invocation (each closes everything before the stack is replaced), and `Vm::execute`'s teardown for error unwinds. No open cell may ever survive its register's extent — that is the use-after-free the design exists to prevent.
+- **The letrec\* black hole is `undefined` in a cell.** A boxed `letrec`-family binding holds `undefined` from scope entry and `%cell-ref` errors as `UninitializedVariable` on it; an unboxed one is never captured before it is initialized, and `GETUPVAL` refusing `undefined` is the backstop. The compiler statically rejects same-function forward references (`PrematureReference`), so the runtime check only fires through captures. The compiler does not emit `SETUPVAL`; the VM, verifier and disassembler keep it.
 - **Rest arguments are call-entry metadata, not an opcode**: `CALL`/`TAILCALL` cons the
   extras into a list placed in `R[nparams]` after the callee window is sized.
 
@@ -267,58 +183,13 @@ VM described in `ruse-bytecode-spec.md`.
 
 ### Control invariants (M7)
 
-- **Several values travel as an open block, and every result reaches a caller through
-  `Vm::deliver`.** `CALL C=0` and `APPLY` leave a block ending at `VmState::open_top`;
-  `CALL`/`TAILCALL`/`PRIMCALL` with `B=0` and `RETURN B=0` consume it, and the verifier
-  requires each producer to be followed directly by a consumer and no jump to land on one.
-  `deliver` honors the receiving `C`: 0 opens a block, 1 discards any count, 2 wants one
-  (none is the unspecified value, two or more is `WrongValueCount`), n≥3 wants exactly
-  n−1. A block can run past the top frame's window, so the root walk extends that frame's
-  range to `open_top` while one is pending.
-- **A variable that is assigned, or a `letrec`-family binding captured before it is
-  initialized, lives in a cell.** A continuation copies registers, so a register changed
-  after something else could observe it would be rolled back by re-entry; the cell is the
-  one place the change is shared. `src/compiler/boxing.rs` decides, `%make-cell`,
-  `%cell-ref` and `%cell-set!` (`PRIMCALL`s) do the access, and a register holding a cell
-  is never rewritten. Self-recursion, mutually recursive internal procedures, named `let`
-  and `do` bind unboxed: when every init from the earliest capture onward is a lambda, no
-  call can run between the capture and the initialization.
-- **The prelude is compiled into a private namespace, and no native calls Scheme.**
-  Definitions and free references in `src/prelude.scm`, and in the lowerings of `guard`,
-  `parameterize` and the `let-values` family, go through reserved aliases
-  (`globals::alias`: the name behind exactly one space), so redefining `apply` or
-  `dynamic-wind` cannot change what control does. The dispatch loop is never re-entered
-  from Rust: sequencing a thunk is Scheme, which is what lets a continuation captured
-  inside one be copied like any other. **That rests on no reader token producing a symbol
-  that starts with a space**; when `|...|` identifiers arrive (M6) the reader or the
-  user-mode lowering must refuse one, or user code can name the private aliases.
-- **A procedure flagged never-returns discards its caller's stack.** `(%never-returns)` is
-  honored in the prelude only; `CALL`/`TAILCALL`/`RAISE` entering such a closure check
-  its arity, then close every open cell and empty the frames, registers and open block
-  (`Vm::enter_discarding`). `raise` and the closure `call/cc` hands out carry it, so a
-  handler or an escape's `after` thunks run with the whole frame budget and
-  `StackOverflow` can be raised and caught without reserved headroom.
-- **Capture touches no upvalue cell; invocation closes every open cell and re-opens
-  none.** `CAPTURECC` copies the registers and frames below the capturing frame plus the
-  wind and handler lists. Invoking a continuation closes all open cells, replaces the
-  stack, and extends the register file to the widest window end over every restored frame
-  (a lower frame can be wider than the one on top). Each `execute` is its own extent: a
-  continuation from an earlier top-level form finishes that form, not the program.
-- **`winds` and `handlers` are rooted Scheme lists in `VmState`.** A wind record is
-  `(before after . handlers-at-entry)`. A failed evaluation is dead but its `after` thunks
-  still run: `Vm::unwind_dead_evaluation` loops while the wind list is non-empty,
-  entering `%unwind-all` on an empty stack with no handler installed (`VmState::dead_winds`
-  holds the list it began from, so `%unwind-to!` can keep the dead evaluation's handlers
-  from being offered an `after` thunk's own errors), and gives up only if the list is
-  not a pair or `%unwind-all` cannot be entered. The error reported is always the
-  original one.
-- **A catchable VM error is offered to handlers once.** The VM restarts it on a discarded
-  stack through the boot-time `raise`, applied to an error object that carries the
-  `VmError`; `VmError::offered` marks the second arrival, which goes straight out.
-  `Rejected`, `UnknownNative`, `Unimplemented`, `Internal` and `Uncaught` are never
-  offered, so a catch-all `guard` cannot turn a ruse bug into a passing test. `%uncaught`
-  returns the original `VmError`, so the embedder sees the kind and span the error had
-  before any handler saw it.
+- **Several values travel as an open block, and every result reaches a caller through `Vm::deliver`.** `CALL C=0` and `APPLY` leave a block ending at `VmState::open_top`; `CALL`/`TAILCALL`/`PRIMCALL` with `B=0` and `RETURN B=0` consume it, and the verifier requires each producer to be followed directly by a consumer and no jump to land on one. `deliver` honors the receiving `C`: 0 opens a block, 1 discards any count, 2 wants one (none is the unspecified value, two or more is `WrongValueCount`), n≥3 wants exactly n−1. A block can run past the top frame's window, so the root walk extends that frame's range to `open_top` while one is pending.
+- **A variable that is assigned, or a `letrec`-family binding captured before it is initialized, lives in a cell.** A continuation copies registers, so a register changed after something else could observe it would be rolled back by re-entry; the cell is the one place the change is shared. `src/compiler/boxing.rs` decides, `%make-cell`, `%cell-ref` and `%cell-set!` (`PRIMCALL`s) do the access, and a register holding a cell is never rewritten. Self-recursion, mutually recursive internal procedures, named `let` and `do` bind unboxed: when every init from the earliest capture onward is a lambda, no call can run between the capture and the initialization.
+- **The prelude is compiled into a private namespace, and no native calls Scheme.** Definitions and free references in `src/prelude.scm`, and in the lowerings of `guard`, `parameterize` and the `let-values` family, go through reserved aliases (`globals::alias`: the name behind exactly one space), so redefining `apply` or `dynamic-wind` cannot change what control does. The dispatch loop is never re-entered from Rust: sequencing a thunk is Scheme, which is what lets a continuation captured inside one be copied like any other. **That rests on no reader token producing a symbol that starts with a space**; when `|...|` identifiers arrive (M6) the reader or the user-mode lowering must refuse one, or user code can name the private aliases.
+- **A procedure flagged never-returns discards its caller's stack.** `(%never-returns)` is honored in the prelude only; `CALL`/`TAILCALL`/`RAISE` entering such a closure check its arity, then close every open cell and empty the frames, registers and open block (`Vm::enter_discarding`). `raise` and the closure `call/cc` hands out carry it, so a handler or an escape's `after` thunks run with the whole frame budget and `StackOverflow` can be raised and caught without reserved headroom.
+- **Capture touches no upvalue cell; invocation closes every open cell and re-opens none.** `CAPTURECC` copies the registers and frames below the capturing frame plus the wind and handler lists. Invoking a continuation closes all open cells, replaces the stack, and extends the register file to the widest window end over every restored frame (a lower frame can be wider than the one on top). Each `execute` is its own extent: a continuation from an earlier top-level form finishes that form, not the program.
+- **`winds` and `handlers` are rooted Scheme lists in `VmState`.** A wind record is `(before after . handlers-at-entry)`. A failed evaluation is dead but its `after` thunks still run: `Vm::unwind_dead_evaluation` loops while the wind list is non-empty, entering `%unwind-all` on an empty stack with no handler installed (`VmState::dead_winds` holds the list it began from, so `%unwind-to!` can keep the dead evaluation's handlers from being offered an `after` thunk's own errors), and gives up only if the list is not a pair or `%unwind-all` cannot be entered. The error reported is always the original one.
+- **A catchable VM error is offered to handlers once.** The VM restarts it on a discarded stack through the boot-time `raise`, applied to an error object that carries the `VmError`; `VmError::offered` marks the second arrival, which goes straight out. `Rejected`, `UnknownNative`, `Unimplemented`, `Internal` and `Uncaught` are never offered, so a catch-all `guard` cannot turn a ruse bug into a passing test. `%uncaught` returns the original `VmError`, so the embedder sees the kind and span the error had before any handler saw it.
 
 ### Value and GC invariants (M1)
 
@@ -353,10 +224,7 @@ VM described in `ruse-bytecode-spec.md`.
 ### Testing
 - `cargo test` - Run standard tests
 - `cargo nextest run` - Run tests with nextest (available in dev environment)
-- Disassembly is snapshot-tested with `insta` (`tests/disasm.rs` and `tests/compile.rs`,
-  snapshots in `tests/snapshots/`). After an intentional output change, regenerate with
-  `INSTA_UPDATE=always cargo test --test disasm --test compile` and review the diff;
-  snapshots are committed, so CI and `nix build` fail on drift
+- Disassembly is snapshot-tested with `insta` (`tests/disasm.rs` and `tests/compile.rs`, snapshots in `tests/snapshots/`). After an intentional output change, regenerate with `INSTA_UPDATE=always cargo test --test disasm --test compile` and review the diff; snapshots are committed, so CI and `nix build` fail on drift
 - The numeric tower has a non-gating differential against `chibi-scheme`
   (`tests/chibi_diff.rs`). It is `#[ignore]`d and returns early unless `RUSE_CHIBI` is
   set; inside `nix develop`, where `chibi` is on `PATH`, run
@@ -388,10 +256,7 @@ the latter two say so with `#![forbid(unsafe_code)]`, which cannot be overridden
 `unsafe impl` must carry a `// SAFETY:` comment justifying it. The comment must begin
 literally `SAFETY:` for the lint to see it.
 
-- `nix run .#miri` - Run the library's unit tests (`cargo miri test --lib`; the
-  integration tests are not interpreted) under Miri, in **both** aliasing models (Stacked
-  Borrows and Tree Borrows), with leak checking on. Extra arguments are forwarded, so
-  `nix run .#miri -- gc::tests::cycles` filters. This is what CI's gating Miri job runs.
+- `nix run .#miri` - Run the library's unit tests (`cargo miri test --lib`; the integration tests are not interpreted) under Miri, in **both** aliasing models (Stacked Borrows and Tree Borrows), with leak checking on. Extra arguments are forwarded, so `nix run .#miri -- gc::tests::cycles` filters. This is what CI's gating Miri job runs.
 
 Miri needs nightly, pinned in `nightly-toolchain.toml`; `flake.nix` and the CI job both read
 that file, so a local run and CI use the same compiler. Bump it deliberately alongside the
@@ -413,14 +278,7 @@ interpreted), and the test that deliberately `mem::forget`s a pin scope is
 ignored for the same reason: `num-bigint` scales by `powi`, which Miri perturbs as well.
 The at-cap `#e1e100000` parse test is ignored because interpreted it takes minutes.
 
-`Vm::new()` compiles and runs `src/prelude.scm` before it returns, which is cheap natively
-but dominates a short test interpreted. A lib test that calls no prelude procedure builds
-its VM with the test-only `Vm::bare()` instead, which installs the natives and skips the
-prelude; a bare VM has no boot-time `raise` or `%unwind-all`, so a runtime error ends the
-evaluation as the fault itself and no `after` thunk runs. Keep `Vm::new()` for any test
-that needs `map`, `call/cc`, `dynamic-wind`, handlers, `guard`, `parameterize` or the
-error-time unwinding, and for the tests that exercise the safepoint, which should see the
-real boot-time heap.
+`Vm::new()` compiles and runs `src/prelude.scm` before it returns, which is cheap natively but dominates a short test interpreted. A lib test that calls no prelude procedure builds its VM with the test-only `Vm::bare()` instead, which installs the natives and skips the prelude; a bare VM has no boot-time `raise` or `%unwind-all`, so a runtime error ends the evaluation as the fault itself and no `after` thunk runs. Keep `Vm::new()` for any test that needs `map`, `call/cc`, `dynamic-wind`, handlers, `guard`, `parameterize` or the error-time unwinding, and for the tests that exercise the safepoint, which should see the real boot-time heap.
 
 ### Nix Integration
 - `nix develop` - Enter development shell with all dependencies
@@ -447,10 +305,7 @@ they conflict:
   spec's "56 opcodes / nine groups" prose is inconsistent with its own §4 enumeration
   (ten groups, 50 opcodes); §4 is authoritative. Test against disassembly text, not raw
   bytes, so the byte table stays cheap to renumber.
-- **R7RS semantics are followed strictly**: exact-rational `DIV` (`(/ 1 3)` ⇒ `1/3`);
-  `with-exception-handler` is non-transferring so `raise-continuable` can return (only
-  `guard` transfers control — the spec's §4.10 `HANDLERPUSH` control-transfer wording is
-  guard-only); inexact `(/ 1.0 0.0)` ⇒ `+inf.0`.
+- **R7RS semantics are followed strictly**: exact-rational `DIV` (`(/ 1 3)` ⇒ `1/3`); `with-exception-handler` is non-transferring so `raise-continuable` can return (only `guard` transfers control, through `call/cc`; `HANDLERPUSH` only records the handler); inexact `(/ 1.0 0.0)` ⇒ `+inf.0`.
 
 ## Error Reporting and Source Tracking
 
