@@ -226,7 +226,11 @@ ops! {
     0x3B HandlerPush "HANDLERPUSH" Asbx;
     /// Drop the innermost handler. It rejects when the handler list is empty. No operands.
     0x3C HandlerPop "HANDLERPOP" Abc;
-    /// Raise the condition in RA. B is a flag: 1 = continuable. C unused.
+    /// Call the boot-time `raise` (`B=0`) or `raise-continuable` (`B=1`) on RA, as a `CALL`
+    /// of it would, with RA as the callee's `r0`. `raise` never returns and discards the
+    /// stack; a continuable raise returns its handler's one value into RA, so the compiler
+    /// must place a real terminator after it. The callees are the prelude's own closures,
+    /// not whatever the public names are bound to. B is a flag; C unused.
     0x3D Raise "RAISE" Abc;
 }
 

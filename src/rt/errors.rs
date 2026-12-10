@@ -87,10 +87,30 @@ fn n_make_error_object(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value,
         .error_object(arg(args, 0), arg(args, 1), ErrorKind::User, None))
 }
 
-/// A raise no handler took ends the evaluation.
+/// The error object for a VM fault: kind `Vm`, the fault's text as its message, no irritants,
+/// and the fault itself as its source, so that one no handler takes reaches the embedder as
+/// the error it was.
+pub(crate) fn from_vm_error(heap: &mut Heap, e: VmError) -> Value {
+    let message = heap.string(e.kind.to_string());
+    heap.error_object(message, Value::NIL, ErrorKind::Vm, Some(Box::new(e)))
+}
+
+/// A raise no handler took ends the evaluation: as the VM fault the object carries, marked
+/// as already offered, or else as `Uncaught` describing the object.
 fn n_uncaught(ctx: &mut NativeCtx<'_>, args: &[Value]) -> Result<Value, VmError> {
+    let obj = arg(args, 0);
+    if let Some(source) = ctx
+        .heap
+        .get::<ErrorObject>(obj)
+        .and_then(|e| e.source.as_deref())
+    {
+        return Err(VmError {
+            offered: true,
+            ..source.clone()
+        });
+    }
     VmErrorKind::Uncaught {
-        description: describe(ctx.heap, arg(args, 0)),
+        description: describe(ctx.heap, obj),
     }
     .err()
 }
@@ -224,6 +244,22 @@ mod tests {
             }
         );
         assert_eq!(err.to_string(), "uncaught exception: 42");
+    }
+
+    #[test]
+    fn a_vm_fault_ends_a_raise_as_itself_and_marked_offered() {
+        let mut boot = boot();
+        let fault = VmError::new(VmErrorKind::DivisionByZero { op: "/" })
+            .with_span(crate::span::Span::new(3, 7));
+        let e = from_vm_error(&mut boot.1, fault.clone());
+
+        let obj = boot.1.get::<ErrorObject>(e).unwrap();
+        assert_eq!((obj.kind, obj.irritants), (ErrorKind::Vm, Value::NIL));
+        assert_eq!(describe(&boot.1, e), "/: division by zero");
+
+        let ended = call(&mut boot, "%uncaught", &[e]).unwrap_err();
+        assert_eq!(ended, fault);
+        assert!(ended.offered && !fault.offered);
     }
 
     /// The reason the printer walks an error object rather than recursing into `describe`.

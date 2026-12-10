@@ -19,10 +19,10 @@
 //! the skip-family comparisons, jumps, pairs and vectors, closures with real captures,
 //! global access, `CALL`/`TAILCALL`/`RETURN`/`RETURN1`, and `PRIMCALL`. `TAILCALL`
 //! reuses the current frame unconditionally — constant-space tail recursion is R7RS
-//! §3.5, not an optimization. Opcodes belonging to later milestones (first-class
-//! control, `DIV`'s exact rationals) return a typed [`VmErrorKind::Unimplemented`]
-//! instead of `unreachable!`, so a hand-assembled prototype degrades into a diagnostic
-//! rather than a crash.
+//! §3.5, not an optimization. The opcodes with no semantics yet (`JMPIDX`, `CADR`,
+//! `TYPEP`, `GETLOCALN`) return a typed [`VmErrorKind::Unimplemented`] instead of
+//! `unreachable!`, so a hand-assembled prototype degrades into a diagnostic rather than a
+//! crash.
 //!
 //! # Upvalues are cells, open then closed
 //!
@@ -66,6 +66,15 @@
 //! code, because a native cannot call Scheme. An evaluation that ends in an error is torn
 //! down to an empty stack, then [`Vm::execute`] runs the prelude's `%unwind-all` on it, one
 //! run at a time, until no wind record is left.
+//!
+//! # The VM's own errors are raised
+//!
+//! A run that ends in a catchable error ([`VmErrorKind::is_catchable`]) that no handler has
+//! been offered is restarted on an empty stack with the prelude's `raise` applied to an error
+//! object carrying the fault, exactly as a program's own `(raise obj)` runs. A handler
+//! therefore gets the whole frame budget, a stack overflow included, and what no handler
+//! takes comes back out of `%uncaught` as the original typed error. `RAISE` enters the same
+//! boot-time closures.
 //!
 //! # Collection happens only at the safepoint
 //!
@@ -158,6 +167,11 @@ pub(crate) struct VmState {
     /// evaluation that died. Held here rather than looked up by name so a program's
     /// definitions cannot change what unwinding does; `undefined` until boot ends.
     pub(crate) unwind_all: Value,
+    /// The prelude's `raise` and `raise-continuable` closures: what the VM's own errors and
+    /// the `RAISE` opcode enter. Held here for the same reason as `unwind_all`, so that
+    /// redefining the public names cannot hijack a VM error; `undefined` until boot ends.
+    pub(crate) raise: Value,
+    pub(crate) raise_continuable: Value,
     /// The previous top-level evaluation's values, kept rooted so an embedder-held
     /// [`Value`] from the last execution survives the next one's collections.
     pub(crate) last_results: Vec<Value>,
@@ -239,6 +253,8 @@ impl Vm {
                 handlers: Value::NIL,
                 dead_winds: Value::NIL,
                 unwind_all: Value::UNDEFINED,
+                raise: Value::UNDEFINED,
+                raise_continuable: Value::UNDEFINED,
                 last_results: Vec::new(),
                 compiled: None,
             },
@@ -267,10 +283,19 @@ impl Vm {
         }
         // The prelude's results are not the embedder's: a new VM has no last values.
         self.state.last_results.clear();
-        let unwind_all = self.heap.symbol(&globals::alias("%unwind-all"));
-        if let Some(closure) = self.state.globals.lookup_value(unwind_all) {
-            self.state.unwind_all = closure;
-        }
+        self.state.unwind_all = self.boot_closure("%unwind-all");
+        self.state.raise = self.boot_closure("raise");
+        self.state.raise_continuable = self.boot_closure("raise-continuable");
+    }
+
+    /// The closure the prelude bound to `name`'s reserved alias, or `undefined` when boot
+    /// ended before defining it.
+    fn boot_closure(&mut self, name: &str) -> Value {
+        let alias = self.heap.symbol(&globals::alias(name));
+        self.state
+            .globals
+            .lookup_value(alias)
+            .unwrap_or(Value::UNDEFINED)
     }
 
     /// The heap values live in. Compilation allocates constants here.
@@ -484,7 +509,7 @@ impl Vm {
             site: None,
         });
 
-        let result = self.run();
+        let result = self.run_offering_errors();
         // Leave nothing behind either way: the next execute starts from a clean frame
         // stack, and no register survives to be misreported by a future root walk.
         self.clear_stack();
@@ -515,9 +540,15 @@ impl Vm {
     }
 
     /// Make `closure`, called on `args`, the bottom frame of an empty stack, ready for
-    /// [`Vm::run`]. It fails, leaving the stack as it was, when `closure` is not a closure or
-    /// `args` do not fit its parameters, so nothing has run yet.
-    fn enter_closure(&mut self, closure: Value, args: &[Value]) -> Result<(), VmError> {
+    /// [`Vm::run`]; `site` is the user call it serves, as [`Frame::site`] says. It fails,
+    /// leaving the stack as it was, when `closure` is not a closure or `args` do not fit its
+    /// parameters, so nothing has run yet.
+    fn enter_closure(
+        &mut self,
+        closure: Value,
+        args: &[Value],
+        site: Option<Span>,
+    ) -> Result<(), VmError> {
         let Some(proto) = self
             .heap
             .get::<Closure>(closure)
@@ -526,8 +557,36 @@ impl Vm {
             return internal_res("a run began from a non-closure");
         };
         self.check_scheme_arity(&proto, args.len())?;
-        self.enter_bottom_frame(closure, proto, args, None);
+        self.enter_bottom_frame(closure, proto, args, site);
         Ok(())
+    }
+
+    /// [`Vm::run`], restarted whenever it ends in a catchable error that no handler has been
+    /// offered. The stack is emptied first, so even a stack overflow is raised with the whole
+    /// frame budget, and the boot-time `raise` becomes the bottom frame on an error object
+    /// carrying the fault, serving the call the fault was found at. The wind and handler lists
+    /// stay as the fault found them, so the handlers offered the error are the ones in effect
+    /// where it happened. An error that ends that run too, such as a handler that overflows,
+    /// is offered to the handlers outside it by the next turn of the loop.
+    ///
+    /// A VM that has not finished booting has no `raise` to enter and returns the error as it
+    /// is. The error object sits in the new frame's first register before the loop restarts
+    /// and nothing collects in between, so it needs no other root.
+    fn run_offering_errors(&mut self) -> Result<(), VmError> {
+        loop {
+            let e = match self.run() {
+                Err(e) if e.kind.is_catchable() && !e.offered => e,
+                outcome => return outcome,
+            };
+            let site = e
+                .span
+                .map(|span| Span::new(span.offset(), span.offset() + span.len()));
+            self.clear_stack();
+            let obj = rt::errors::from_vm_error(&mut self.heap, e.clone());
+            if self.enter_closure(self.state.raise, &[obj], site).is_err() {
+                return Err(e);
+            }
+        }
     }
 
     /// An evaluation is dead once an error ended it: run the `after` thunks of the extents it
@@ -550,14 +609,14 @@ impl Vm {
         while !self.state.winds.is_null() {
             let unwind_all = self.state.unwind_all;
             let is_pair = self.heap.get::<Pair>(self.state.winds).is_some();
-            if !is_pair || self.enter_closure(unwind_all, &[]).is_err() {
+            if !is_pair || self.enter_closure(unwind_all, &[], None).is_err() {
                 self.state.winds = Value::NIL;
                 break;
             }
             self.state.dead_winds = self.state.winds;
             // Once entered over a pair, the run removes the head record before anything in
             // it can fail, so each run makes progress whatever its outcome.
-            let _ = self.run();
+            let _ = self.run_offering_errors();
             self.clear_stack();
         }
         self.state.dead_winds = Value::NIL;
@@ -942,7 +1001,7 @@ impl Vm {
                 self.state.handlers =
                     rt::dynamic::pop(&self.heap, self.state.handlers, Op::HandlerPop.mnemonic())?;
             }
-            Op::Raise => return unimplemented_op("raise (RAISE)", "M7"),
+            Op::Raise => return self.raise(base, a, b == 1),
         }
         Ok(Flow::Continue)
     }
@@ -960,30 +1019,7 @@ impl Vm {
 
         match self.callee_kind(callee) {
             Callee::Closure(proto) => {
-                self.check_scheme_arity(&proto, nargs)?;
-                // The callee enters as the bottom frame, so it costs the limit nothing.
-                if proto.never_returns {
-                    let args = self.arg_block(base + a + 1, nargs)?;
-                    return self.enter_discarding(callee, proto, &args);
-                }
-                if self.state.frames.len() >= self.frame_limit {
-                    return VmErrorKind::StackOverflow {
-                        limit: self.frame_limit,
-                    }
-                    .err();
-                }
-                let new_base = base + a + 1;
-                self.enter_window(&proto, new_base, nargs);
-                self.state.frames.push(Frame {
-                    proto,
-                    closure: callee,
-                    base: new_base,
-                    pc: 0,
-                    ret_base: base + a,
-                    nresults: c,
-                    site: None,
-                });
-                Ok(Flow::Continue)
+                self.call_closure(callee, proto, base + a + 1, nargs, base + a, c)
             }
             Callee::Native(index) => {
                 let result = self.run_native(index, base + a + 1, nargs)?;
@@ -1000,6 +1036,63 @@ impl Vm {
             }
             .err(),
         }
+    }
+
+    /// Call the closure `callee` on the `nargs` arguments already sitting at absolute register
+    /// `args_at`, which becomes the new window's `r0`; its results reach the caller as
+    /// [`Vm::deliver`] describes for `nresults`, at `ret_base`.
+    fn call_closure(
+        &mut self,
+        callee: Value,
+        proto: Rc<Proto>,
+        args_at: usize,
+        nargs: usize,
+        ret_base: usize,
+        nresults: u8,
+    ) -> Result<Flow, VmError> {
+        self.check_scheme_arity(&proto, nargs)?;
+        // The callee enters as the bottom frame, so it costs the limit nothing.
+        if proto.never_returns {
+            let args = self.arg_block(args_at, nargs)?;
+            return self.enter_discarding(callee, proto, &args);
+        }
+        if self.state.frames.len() >= self.frame_limit {
+            return VmErrorKind::StackOverflow {
+                limit: self.frame_limit,
+            }
+            .err();
+        }
+        self.enter_window(&proto, args_at, nargs);
+        self.state.frames.push(Frame {
+            proto,
+            closure: callee,
+            base: args_at,
+            pc: 0,
+            ret_base,
+            nresults,
+            site: None,
+        });
+        Ok(Flow::Continue)
+    }
+
+    /// `RAISE A B`: call the boot-time `raise` (`B=0`) or `raise-continuable` (`B=1`) on
+    /// `R[A]`, as a `CALL` of it would. The argument is already where the callee's `r0` goes,
+    /// and a continuable raise's one result lands back in `R[A]`. Whether the stack is
+    /// discarded is `raise`'s own declaration, not this instruction's.
+    fn raise(&mut self, base: usize, a: usize, continuable: bool) -> Result<Flow, VmError> {
+        let callee = if continuable {
+            self.state.raise_continuable
+        } else {
+            self.state.raise
+        };
+        let Some(proto) = self
+            .heap
+            .get::<Closure>(callee)
+            .map(|c| Rc::clone(&c.proto))
+        else {
+            return internal("RAISE ran before the prelude defined its raise procedures");
+        };
+        self.call_closure(callee, proto, base + a, 1, base + a, 2)
     }
 
     /// `TAILCALL A B`: replace the current frame. Never grows the frame stack — this is
@@ -1759,10 +1852,10 @@ mod tests {
     }
 
     #[test]
-    fn future_milestone_opcodes_are_typed_refusals() {
+    fn unimplemented_opcodes_are_typed_refusals() {
         let proto = Rc::new(Proto {
             code: vec![
-                Insn::iabc(Op::Raise, 0, 0, 0),
+                Insn::iabc(Op::JmpIdx, 0, 0, 0),
                 Insn::iabc(Op::Return1, 0, 0, 0),
             ],
             max_window: 1,
@@ -1772,10 +1865,56 @@ mod tests {
         assert!(matches!(
             err.kind,
             VmErrorKind::Unimplemented {
-                milestone: "M7",
+                milestone: "M4",
                 ..
             }
         ));
+    }
+
+    /// `RAISE` calls the closures the prelude boot stored, not whatever the public names are
+    /// bound to now.
+    #[test]
+    fn raise_enters_the_boot_procedures() {
+        let mut vm = quiet_vm();
+        eval(&mut vm, "(define (h e) (* e 2))");
+        let handler = vm.global("h").unwrap();
+        let uncaught = Rc::new(Proto {
+            code: vec![
+                Insn::iasbx(Op::LoadI, 0, 7),
+                Insn::iabc(Op::Raise, 0, 0, 0),
+                Insn::iabc(Op::Return1, 0, 0, 0),
+            ],
+            max_window: 1,
+            ..Proto::default()
+        });
+        let continuable = Rc::new(Proto {
+            code: vec![
+                Insn::iabx(Op::LoadK, 0, 0),
+                Insn::iasbx(Op::HandlerPush, 0, 0),
+                Insn::iasbx(Op::LoadI, 1, 21),
+                Insn::iabc(Op::Raise, 1, 1, 0),
+                Insn::iabc(Op::HandlerPop, 0, 0, 0),
+                Insn::iabc(Op::Return1, 1, 0, 0),
+            ],
+            consts: vec![handler],
+            max_window: 3,
+            ..Proto::default()
+        });
+        let check = |vm: &mut Vm| {
+            let err = vm.execute(Rc::clone(&uncaught)).unwrap_err();
+            assert_eq!(
+                err.kind,
+                VmErrorKind::Uncaught {
+                    description: "uncaught exception: 7".to_string()
+                }
+            );
+            let v = vm.execute(Rc::clone(&continuable)).unwrap();
+            assert_eq!(v.as_fixnum(), Some(42));
+        };
+        check(&mut vm);
+        eval(&mut vm, "(define (raise x) 'hijacked)");
+        eval(&mut vm, "(define (raise-continuable x) 'hijacked)");
+        check(&mut vm);
     }
 
     #[test]

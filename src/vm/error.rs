@@ -13,7 +13,7 @@ use crate::span::Span;
 
 /// Why execution stopped, plus the source span of the faulting instruction when the
 /// prototype kept its debug info ([`Proto::spans`](crate::bytecode::Proto::spans)).
-#[derive(Debug, Clone, PartialEq, Eq, Error, Diagnostic)]
+#[derive(Debug, Clone, Error, Diagnostic)]
 #[error("{kind}")]
 pub struct VmError {
     /// What went wrong.
@@ -21,12 +21,28 @@ pub struct VmError {
     /// Where in the source, when known.
     #[label("{kind}")]
     pub span: Option<SourceSpan>,
+    /// Whether the handlers have already been offered this error. `%uncaught` sets it on the
+    /// error it ends a raise with, so the VM does not offer it a second time on its way out.
+    /// It records where the error has been, not what it is, so equality ignores it.
+    pub(crate) offered: bool,
 }
+
+impl PartialEq for VmError {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.span == other.span
+    }
+}
+
+impl Eq for VmError {}
 
 impl VmError {
     /// An error with no location yet; the dispatch loop attaches one on the way out.
     pub fn new(kind: VmErrorKind) -> Self {
-        Self { kind, span: None }
+        Self {
+            kind,
+            span: None,
+            offered: false,
+        }
     }
 
     /// Attach `span` unless a more precise one is already present. Runtime functions
@@ -127,6 +143,32 @@ pub enum VmErrorKind {
 }
 
 impl VmErrorKind {
+    /// Whether a program's handlers are offered this error. `Rejected`, `UnknownNative`,
+    /// `Unimplemented` and `Internal` are ruse's own faults, which no correct program compiled
+    /// by ruse can cause: a catch-all `guard` clause would turn a ruse bug into a passing test
+    /// with no trace, so they end the evaluation and reach the embedder. `Uncaught` is what a
+    /// declined raise already became.
+    pub fn is_catchable(&self) -> bool {
+        match self {
+            Self::UnboundVariable { .. }
+            | Self::WrongType { .. }
+            | Self::DivisionByZero { .. }
+            | Self::NumericDomain { .. }
+            | Self::NotCallable { .. }
+            | Self::WrongArity { .. }
+            | Self::WrongValueCount { .. }
+            | Self::StackOverflow { .. }
+            | Self::UninitializedVariable
+            | Self::IndexOutOfBounds { .. }
+            | Self::Io { .. } => true,
+            Self::Rejected { .. }
+            | Self::UnknownNative { .. }
+            | Self::Unimplemented { .. }
+            | Self::Internal { .. }
+            | Self::Uncaught { .. } => false,
+        }
+    }
+
     /// Shorthand used by the dispatch loop and natives.
     pub(crate) fn err<T>(self) -> Result<T, VmError> {
         Err(VmError::new(self))
@@ -173,6 +215,72 @@ mod tests {
             detail: "no exact representation",
         });
         assert_eq!(e.to_string(), "exact: no exact representation");
+    }
+
+    #[test]
+    fn catchable_kinds_are_the_designs_left_column() {
+        use VmErrorKind::*;
+        let catchable = [
+            UnboundVariable { name: "x".into() },
+            WrongType {
+                op: "car",
+                expected: "a pair",
+                got: "number",
+            },
+            DivisionByZero { op: "/" },
+            NumericDomain {
+                op: "exact",
+                detail: "no exact representation",
+            },
+            NotCallable { got: "number" },
+            WrongArity {
+                name: "f".into(),
+                expected: "1".into(),
+                got: 2,
+            },
+            UninitializedVariable,
+            IndexOutOfBounds { index: 5, len: 1 },
+            Io {
+                message: "closed".into(),
+            },
+            WrongValueCount {
+                expected: 1,
+                got: 2,
+            },
+            StackOverflow { limit: 8 },
+        ];
+        let never_offered = [
+            Rejected {
+                message: "bad".into(),
+            },
+            UnknownNative { index: 999 },
+            Unimplemented {
+                what: "CADR",
+                milestone: "later",
+            },
+            Internal {
+                detail: "bug".into(),
+            },
+            Uncaught {
+                description: "uncaught exception: 7".into(),
+            },
+        ];
+        for kind in &catchable {
+            assert!(kind.is_catchable(), "{kind:?}");
+        }
+        for kind in &never_offered {
+            assert!(!kind.is_catchable(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_offered_mark_is_not_part_of_an_errors_identity() {
+        let fresh = VmError::new(VmErrorKind::UninitializedVariable);
+        let offered = VmError {
+            offered: true,
+            ..fresh.clone()
+        };
+        assert_eq!(fresh, offered);
     }
 
     #[test]

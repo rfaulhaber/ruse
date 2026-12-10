@@ -614,12 +614,18 @@ fn a_dead_evaluations_handlers_do_not_see_what_its_after_thunks_raise() {
                    (lambda () (esc #f)))) \
                (lambda () (raise-continuable 'in-after)))))",
     );
-    assert!(matches!(
-        vm_kind(&e),
-        VmErrorKind::WrongType { op: "car", .. }
-    ));
+    // The handler is offered the `car` fault and returns from it, which a non-continuable
+    // raise reports as an error nobody handles; that is what kills the evaluation.
+    assert!(matches!(vm_kind(&e), VmErrorKind::Uncaught { .. }));
     assert!(vm.last_values().is_empty());
-    assert_eq!(show(&mut vm, "(reverse log)"), "((handler boom))");
+    // It saw `boom` and the fault, and never what an after thunk raised.
+    assert_eq!(
+        show(
+            &mut vm,
+            "(map (lambda (entry) (if (error-object? (cadr entry)) 'fault (cadr entry))) (reverse log))"
+        ),
+        "(boom fault)"
+    );
 }
 
 /// What an `after` thunk installs for itself keeps working while an evaluation unwinds: here
@@ -1105,4 +1111,143 @@ fn redefining_the_control_procedures_does_not_reach_into_guard() {
         "(caught boom)"
     );
     assert_eq!(show(&mut vm, "(guard (e (#t 0)) 1 2)"), "2");
+}
+
+#[test]
+fn vm_errors_are_error_objects() {
+    let mut vm = vm();
+    vm.set_frame_limit(200);
+    eval(&mut vm, "(define (runaway n) (+ 1 (runaway (+ n 1))))");
+    for src in [
+        "(no-such-variable)",
+        "(car 5)",
+        "(/ 1 0)",
+        "(exact-integer-sqrt -1)",
+        "(5 5)",
+        "((lambda (x) x))",
+        "(letrec ((x (begin ((lambda () x)) 1))) x)",
+        "(vector-ref (make-vector 1 0) 5)",
+        "(+ 1 (values 1 2))",
+        "(runaway 0)",
+    ] {
+        // Unhandled, the embedder sees the same typed error as before M7.
+        let RuseError::Vm(plain) = eval_err(&mut vm, src) else {
+            panic!("{src}")
+        };
+        assert!(plain.kind.is_catchable() && plain.span.is_some(), "{src}");
+        // Declined by every clause, it is still that error.
+        let RuseError::Vm(declined) =
+            eval_err(&mut vm, &format!("(guard (e ((string? e) 'no)) {src})"))
+        else {
+            panic!("{src}")
+        };
+        assert_eq!(declined.kind, plain.kind, "{src}");
+        // Caught, it is an error object whose message is the error's text.
+        let v = eval(
+            &mut vm,
+            &format!("(guard (e ((error-object? e) (error-object-message e))) {src})"),
+        );
+        let got = ruse::rt::write::value_to_string(vm.heap(), v, ruse::rt::write::Style::Display);
+        assert_eq!(got, plain.kind.to_string(), "{src}");
+    }
+}
+
+#[test]
+fn stack_overflow_is_catchable() {
+    let mut vm = vm();
+    vm.set_frame_limit(200);
+    eval(&mut vm, NOTE);
+    eval(&mut vm, "(define (runaway n) (+ 1 (runaway (+ n 1))))");
+    let src = "(guard (e (#t (note 'handler) 'caught))
+                 (dynamic-wind (lambda () (note 'in1))
+                   (lambda () (dynamic-wind (lambda () (note 'in2)) (lambda () (runaway 0)) (lambda () (note 'out2))))
+                   (lambda () (note 'out1))))";
+    assert_eq!(show(&mut vm, src), "caught");
+    assert_eq!(
+        show(&mut vm, "(reverse log)"),
+        "(in1 in2 out2 out1 handler)"
+    );
+    // The same VM overflows and recovers again.
+    assert_eq!(
+        show(&mut vm, "(guard (e (#t 'again)) (runaway 0))"),
+        "again"
+    );
+    // A handler that overflows is raised to the handler outside it.
+    assert_eq!(
+        show(
+            &mut vm,
+            "(guard (outer (#t 'outer)) (with-exception-handler (lambda (e) (runaway 0)) (lambda () (runaway 0))))"
+        ),
+        "outer"
+    );
+    // A closure made in a discarded frame still reads its captured variable.
+    eval(
+        &mut vm,
+        "(define saved #f) (define (mk x) (set! saved (lambda () x)) (runaway 0))",
+    );
+    assert_eq!(show(&mut vm, "(guard (e (#t (saved))) (mk 42))"), "42");
+}
+
+#[test]
+fn a_raise_is_caught_at_every_depth() {
+    let mut vm = vm();
+    vm.set_frame_limit(60);
+    // `down` raises in tail position; `down2` raises with work still to do, so its call to
+    // `raise` is a non-tail `CALL` that the frame limit must not refuse.
+    eval(
+        &mut vm,
+        "(define (down n) (if (= n 0) (raise 'x) (+ 1 (down (- n 1)))))",
+    );
+    eval(
+        &mut vm,
+        "(define (down2 n) (if (= n 0) (+ 1 (raise 'x)) (+ 1 (down2 (- n 1)))))",
+    );
+    for depth in 0..80 {
+        for proc in ["down", "down2"] {
+            let src = format!("(guard (e (#t 'caught)) ({proc} {depth}))");
+            assert_eq!(show(&mut vm, &src), "caught", "{proc} at depth {depth}");
+        }
+    }
+}
+
+#[test]
+fn a_handler_that_returns_from_a_vm_error_reports_at_the_fault() {
+    let mut vm = vm();
+    let src = "(with-exception-handler (lambda (e) 0) (lambda () (car '())))";
+    let RuseError::Vm(e) = eval_err(&mut vm, src) else {
+        panic!("not a VM error")
+    };
+    assert!(matches!(e.kind, VmErrorKind::Uncaught { .. }));
+    assert_eq!(
+        e.span.map(|s| (s.offset(), s.len())),
+        Some((src.find("(car '())").unwrap(), 9))
+    );
+}
+
+#[test]
+fn ruse_faults_are_never_offered_and_unwinding_runs_without_dead_handlers() {
+    let mut vm = vm();
+    eval(&mut vm, NOTE);
+    vm.register_native("internal-fault", 0, Some(0), internal_fault);
+    for src in [
+        "(guard (e (#t 'caught)) (internal-fault))",
+        "(with-exception-handler (lambda (e) 'handled) (lambda () (internal-fault)))",
+        // The dead evaluation's handler is not offered what an after thunk raises.
+        "(with-exception-handler (lambda (e) (note 'dead-handler) 0)
+           (lambda () (dynamic-wind (lambda () #f) (lambda () (internal-fault)) (lambda () (raise-continuable 'late)))))",
+    ] {
+        assert!(
+            matches!(vm_kind(&eval_err(&mut vm, src)), VmErrorKind::Internal { .. }),
+            "{src}"
+        );
+    }
+    assert_eq!(show(&mut vm, "log"), "()");
+    // A guard inside an after thunk works while unwinding, and the original error is reported.
+    let e = eval_err(
+        &mut vm,
+        "(dynamic-wind (lambda () #f) (lambda () (internal-fault))
+           (lambda () (note (guard (e (#t 'cleanup-caught)) (vector-ref (make-vector 1 0) 5)))))",
+    );
+    assert!(matches!(vm_kind(&e), VmErrorKind::Internal { .. }));
+    assert_eq!(show(&mut vm, "log"), "(cleanup-caught)");
 }
