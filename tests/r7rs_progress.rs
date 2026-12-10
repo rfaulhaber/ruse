@@ -1,10 +1,10 @@
 //! Incremental progress driver over `tests/r7rs_suite/r7rs.scm`, chibi-scheme's R7RS
-//! compliance suite. M3 implements a fixed slice of R7RS — most of the suite either fails to
-//! lex (the lexer has no vector literals, block comments, datum comments or pipe symbols
-//! yet), fails to compile (macros, `case-lambda`, ports, ... are all future milestones), or
-//! hits unbound variables at runtime. None of that is a test failure: it is exactly the
-//! state M3 is supposed to be in. What must hold is narrower and sharper — at least one real
-//! test from the suite's own harness passes, and none of the ones that run come out wrong.
+//! compliance suite. Much of the suite does not run yet: its forms fail to lex (the lexer has
+//! no vector literals, block comments, datum comments or pipe symbols yet), fail to compile
+//! (macros, `case-lambda`, ports, ... are all future milestones), or hit unbound variables at
+//! runtime, and such a form is skipped, not counted as a failure. What is gated is the tally
+//! of the tests that do run, from both sides: at least `MIN_PASSED` pass and exactly
+//! `KNOWN_FAILED` fail, so an improvement and a regression each force an edit to this file.
 //!
 //! The suite is parsed one top-level form at a time rather than as a whole file, because a
 //! single unsupported token anywhere would otherwise kill the entire parse. `split_forms`
@@ -280,20 +280,20 @@ const SHIM: &str = "
 /// continuations, `dynamic-wind`, exceptions and parameters).
 const MIN_PASSED: i64 = 400;
 
-/// The suite's failures, as an exact count rather than zero. Once an unbound variable is a
-/// catchable error, `(guard (exn (else exn)) ...)` around a call to a procedure that does
-/// not exist yet yields the unbound-variable error object instead of aborting the form, so
-/// four tests that used to be skipped now run and fail: each expects `#t` from `file-error?`
-/// or `read-error?` and gets `#f`. They clear when the missing procedures arrive, and the
-/// count must then drop with them, so a fix and a regression both force an edit here:
+/// The suite's failures, as an exact count rather than zero. Four tests wrap a call to a
+/// procedure that does not exist yet in `(guard (exn (else exn)) ...)`: the call raises an
+/// unbound-variable error, the `guard` returns that error object, and each test expects `#t`
+/// from `file-error?` or `read-error?` and gets `#f`. Each clears when the missing procedure
+/// arrives, and the count must then drop with it, so a fix and a regression both force an
+/// edit here:
 ///
 /// - `r7rs.scm:1811`, `open-input-file`: a file error (M9)
 /// - `r7rs.scm:2513`, `delete-file`: a file error (M9)
 /// - `r7rs.scm:1816` and `:1818`, `read` over `open-input-string`: read errors (M6, with the
 ///   string ports of M9)
 ///
-/// The same effect can make a catch-all `guard` pass for the wrong reason, which is why the
-/// tally stays a ratchet and not a conformance claim.
+/// A catch-all `guard` can likewise pass for the wrong reason, which is why the tally stays a
+/// ratchet and not a conformance claim.
 const KNOWN_FAILED: i64 = 4;
 
 #[test]

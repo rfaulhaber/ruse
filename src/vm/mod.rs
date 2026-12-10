@@ -612,9 +612,9 @@ impl Vm {
     ///
     /// Two states give up instead, leaving the wind list empty: a list whose head is not a
     /// pair, which `%unwind-all` could not take a record from, and a `%unwind-all` that cannot
-    /// be entered. Each would repeat forever with no record removed. A program cannot cause
-    /// either: only a broken VM invariant, or an embedder's native storing a malformed list
-    /// through [`NativeCtx::winds`].
+    /// be entered. Each would repeat forever with no record removed. Neither a program nor
+    /// an embedder's native can cause one ([`NativeCtx::winds`] is crate-private); only a
+    /// broken VM invariant can.
     ///
     /// Each run is told the wind list it began from (`dead_winds`), so that when an `after`
     /// thunk leaves through a continuation, the prelude can unwind the dead evaluation's
@@ -2775,7 +2775,7 @@ mod tests {
         assert_eq!(written(&vm, v), "(1 2 3 4 5 6 7 8 9)");
     }
 
-    /// What an embedder's native could do through `NativeCtx::winds`.
+    /// A broken VM invariant: a native leaving something other than a list in `winds`.
     fn corrupt_winds(ctx: &mut NativeCtx<'_>, _: &[Value]) -> Result<Value, VmError> {
         *ctx.winds = Value::fixnum(5).unwrap();
         internal_res("corrupted winds")

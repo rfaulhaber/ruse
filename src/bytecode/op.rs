@@ -229,9 +229,11 @@ ops! {
     /// Call the boot-time `raise` (`B=0`) or `raise-continuable` (`B=1`) on RA, as a `CALL`
     /// of it would, with RA as the callee's `r0`. `raise` never returns and discards the
     /// stack; a continuable raise returns its handler's one value into RA and resumes at the
-    /// next instruction, so the verifier does not count `RAISE` as a terminator. The callees
-    /// are the prelude's own closures, not whatever the public names are bound to. B is a
-    /// flag; C unused.
+    /// next instruction, so the verifier does not count `RAISE` as a terminator. RA is not
+    /// preserved: it holds the object going in and, for `B=1`, the result coming back, and an
+    /// open cell over it is closed when the callee returns (`raise` closes every open cell as
+    /// it discards the stack). The callees are the prelude's own closures, not whatever the
+    /// public names are bound to. B is a flag; C unused.
     0x3D Raise "RAISE" Abc;
 }
 

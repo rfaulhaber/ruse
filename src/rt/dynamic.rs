@@ -15,8 +15,9 @@ use crate::value::Value;
 use crate::value::object::Pair;
 use crate::vm::error::{VmError, VmErrorKind};
 
-/// The natives this module installs, after the cell natives. Order is append-only. Their
-/// `%` names keep them off the public namespace.
+/// The natives this module installs directly after the cell natives; [`UNWIND_DEFS`] holds
+/// the one it installs later, after the error natives. Order is append-only. Their `%`
+/// names keep them off the public namespace.
 pub(crate) const DEFS: &[(&str, usize, Option<usize>, NativeFn)] = &[
     ("%winds", 0, Some(0), n_winds),
     ("%set-winds!", 1, Some(1), n_set_winds),

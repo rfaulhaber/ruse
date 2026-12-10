@@ -230,7 +230,7 @@ Globals are resolved to integer slots at link time; `K[Bx]` holds the symbol for
 | `VECREF A B C` | iABC | `RA := (vector-ref RB RC)`. Bounds- and type-checked. Hot enough for an opcode. |
 | `VECSET A B C` | iABC | `(vector-set! RA RB RC)`. Bounds-checked, write barrier. |
 | `NEWVEC A B C` | iABC | `RA := (make-vector RB RC)` (length, fill). Allocates. |
-| `PRIMCALL A B C` | iABC | Call primitive runtime function number `C` (an index into the native-fn table) with `B−1` args from `R[A+1..]`, result in `RA`. **The escape hatch.** Every R7RS procedure without a dedicated opcode — `string-ref`, `assoc`, `sqrt`, `write`, `gcd`, `make-string`, the entire numeric tower's named operations — is a `PRIMCALL`. Adding a library procedure never requires a new opcode. |
+| `PRIMCALL A B C` | iABC | Call primitive runtime function number `C` (an index into the native-fn table) with `B−1` args from `R[A+1..]` (`B=0` takes the open block from `R[A+1]` to the open top, as `CALL`'s does), result in `RA`. **The escape hatch.** Every R7RS procedure without a dedicated opcode — `string-ref`, `assoc`, `sqrt`, `write`, `gcd`, `make-string`, the entire numeric tower's named operations — is a `PRIMCALL`. Adding a library procedure never requires a new opcode. |
 
 `PRIMCALL` vs `CALL`: `CALL` invokes a Scheme closure (pushes a frame, runs bytecode); `PRIMCALL` invokes Rust code with no new bytecode frame. Keeping them distinct lets the VM skip frame setup for primitives and lets primitives be open-coded by a future JIT.
 

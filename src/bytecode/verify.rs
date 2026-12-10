@@ -633,8 +633,8 @@ fn verify_one(proto: &Proto, parent: Option<&Proto>, label: &str) -> Result<(), 
     }
 
     // ---------------------------------------------------------------- termination
-    // `RAISE` is deliberately absent from the terminator set: a continuable raise resumes
-    // at the next instruction, so the compiler must place a real terminator after it.
+    // Every prototype must end in a terminator. `RAISE` is deliberately not one: its `B=1`
+    // form returns and resumes at the next instruction, so something must still follow it.
     let last_pc = proto.code.len() - 1;
     let last = proto.code[last_pc];
     match last.opcode() {
