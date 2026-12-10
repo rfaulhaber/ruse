@@ -22,11 +22,14 @@
 //! already `Ir::LetRec` there, and a lambda that a derived form introduces is visible as
 //! one.
 
+use super::CompileError;
 use super::ir::{Ir, IrBinding, IrLambda};
 
-/// Decide rules (a) and (b) for every binding in `ir`.
-pub(crate) fn mark_boxed(ir: &mut Ir) {
-    Marker::default().walk(ir);
+/// Decide rules (a) and (b) for every binding in `ir`. An error is a broken invariant of
+/// the pass itself, never a property of the program: carrying on would leave bindings
+/// unmarked and emit unboxed code that a continuation re-entry silently rolls back.
+pub(crate) fn mark_boxed(ir: &mut Ir) -> Result<(), CompileError> {
+    Marker::default().walk(ir)
 }
 
 /// One name a frame binds, and whether a `set!` has resolved to it.
@@ -36,7 +39,6 @@ struct Slot {
 }
 
 /// What a `letrec` group needs to know to apply rule (b).
-#[derive(Default)]
 struct Group {
     /// The init being walked; `None` while walking the group's body.
     current: Option<usize>,
@@ -53,26 +55,26 @@ impl Group {
     }
 
     /// Whether rule (b) boxes binding `j`, given which inits are lambda expressions.
-    fn captured_early(&self, j: usize, lambda_inits: &[bool]) -> bool {
+    fn captured_early(&self, j: usize, lambda_inits: &[bool]) -> Result<bool, CompileError> {
         let earliest = (0..=j).find(|&i| {
             self.captured_by
                 .get(i)
                 .is_some_and(|row| row.get(j) == Some(&true))
         });
         let Some(i) = earliest else {
-            return false;
+            return Ok(false);
         };
-        !lambda_inits
+        let window = lambda_inits
             .get(i..=j)
-            .unwrap_or_default()
-            .iter()
-            .all(|&l| l)
+            .ok_or_else(|| CompileError::Internal {
+                detail: "a letrec init window ran past the group in the boxing pass".to_string(),
+            })?;
+        Ok(!window.iter().all(|&l| l))
     }
 }
 
 /// One lexical scope on the walk's stack: a lambda's parameters, a `let`'s bindings or a
 /// `letrec` group.
-#[derive(Default)]
 struct Frame {
     slots: Vec<Slot>,
     /// How many lambdas enclosed the scope's own code when it was entered. A reference
@@ -88,40 +90,42 @@ struct Marker {
 }
 
 impl Marker {
-    fn walk(&mut self, ir: &mut Ir) {
+    fn walk(&mut self, ir: &mut Ir) -> Result<(), CompileError> {
         match ir {
             Ir::Datum(_) => {}
             Ir::Var(name, _) => self.reference(name),
             Ir::If {
                 cond, then, els, ..
             } => {
-                self.walk(cond);
-                self.walk(then);
+                self.walk(cond)?;
+                self.walk(then)?;
                 if let Some(els) = els {
-                    self.walk(els);
+                    self.walk(els)?;
                 }
             }
-            Ir::Lambda(l) => self.lambda(l),
+            Ir::Lambda(l) => self.lambda(l)?,
             Ir::Call { head, args, .. } => {
-                self.walk(head);
-                self.walk_all(args);
+                self.walk(head)?;
+                self.walk_all(args)?;
             }
-            Ir::Define { value, .. } => self.walk(value),
+            Ir::Define { value, .. } => self.walk(value)?,
             Ir::Set { name, value, .. } => {
                 self.assign(name);
-                self.walk(value);
+                self.walk(value)?;
             }
-            Ir::Begin { body, .. } => self.walk_all(body),
-            Ir::Let { bindings, body, .. } => self.let_form(bindings, body),
-            Ir::LetRec { bindings, body, .. } => self.letrec(bindings, body),
-            Ir::Intrinsic { args, .. } => self.walk_all(args),
+            Ir::Begin { body, .. } => self.walk_all(body)?,
+            Ir::Let { bindings, body, .. } => self.let_form(bindings, body)?,
+            Ir::LetRec { bindings, body, .. } => self.letrec(bindings, body)?,
+            Ir::Intrinsic { args, .. } => self.walk_all(args)?,
         }
+        Ok(())
     }
 
-    fn walk_all(&mut self, irs: &mut [Ir]) {
+    fn walk_all(&mut self, irs: &mut [Ir]) -> Result<(), CompileError> {
         for ir in irs {
-            self.walk(ir);
+            self.walk(ir)?;
         }
+        Ok(())
     }
 
     fn push(&mut self, names: impl IntoIterator<Item = String>, group: Option<Group>) {
@@ -138,8 +142,10 @@ impl Marker {
         });
     }
 
-    fn pop(&mut self) -> Frame {
-        self.frames.pop().unwrap_or_default()
+    fn pop(&mut self) -> Result<Frame, CompileError> {
+        self.frames.pop().ok_or_else(|| CompileError::Internal {
+            detail: "the boxing pass's scope stack was empty at the end of a scope".to_string(),
+        })
     }
 
     /// The innermost frame binding `name`, and the binding's index in it. Within a frame
@@ -178,47 +184,56 @@ impl Marker {
         }
     }
 
-    fn lambda(&mut self, l: &mut IrLambda) {
+    fn lambda(&mut self, l: &mut IrLambda) -> Result<(), CompileError> {
         self.lambda_depth += 1;
         self.push(l.params.iter().chain(&l.rest).cloned(), None);
-        self.walk_all(&mut l.body);
-        l.boxed_params = self.pop().slots.iter().map(|s| s.assigned).collect();
+        self.walk_all(&mut l.body)?;
+        l.boxed_params = self.pop()?.slots.iter().map(|s| s.assigned).collect();
         self.lambda_depth -= 1;
+        Ok(())
     }
 
     /// A `let`'s inits are outside its scope, so a `set!` in one never reaches its own
     /// bindings.
-    fn let_form(&mut self, bindings: &mut [IrBinding], body: &mut [Ir]) {
+    fn let_form(
+        &mut self,
+        bindings: &mut [IrBinding],
+        body: &mut [Ir],
+    ) -> Result<(), CompileError> {
         for b in bindings.iter_mut() {
-            self.walk(&mut b.init);
+            self.walk(&mut b.init)?;
         }
         self.push(bindings.iter().map(|b| b.name.clone()), None);
-        self.walk_all(body);
-        for (b, slot) in bindings.iter_mut().zip(self.pop().slots) {
+        self.walk_all(body)?;
+        for (b, slot) in bindings.iter_mut().zip(self.pop()?.slots) {
             b.boxed = slot.assigned;
         }
+        Ok(())
     }
 
-    fn letrec(&mut self, bindings: &mut [IrBinding], body: &mut [Ir]) {
+    fn letrec(&mut self, bindings: &mut [IrBinding], body: &mut [Ir]) -> Result<(), CompileError> {
         self.push(
             bindings.iter().map(|b| b.name.clone()),
             Some(Group::new(bindings.len())),
         );
         for (i, b) in bindings.iter_mut().enumerate() {
             self.set_current_init(Some(i));
-            self.walk(&mut b.init);
+            self.walk(&mut b.init)?;
         }
         self.set_current_init(None);
-        self.walk_all(body);
-        let frame = self.pop();
-        let group = frame.group.unwrap_or_default();
+        self.walk_all(body)?;
+        let frame = self.pop()?;
+        let group = frame.group.ok_or_else(|| CompileError::Internal {
+            detail: "a letrec scope lost its group in the boxing pass".to_string(),
+        })?;
         let lambda_inits: Vec<bool> = bindings
             .iter()
             .map(|b| matches!(b.init, Ir::Lambda(_)))
             .collect();
         for (j, (b, slot)) in bindings.iter_mut().zip(frame.slots).enumerate() {
-            b.boxed = slot.assigned || group.captured_early(j, &lambda_inits);
+            b.boxed = slot.assigned || group.captured_early(j, &lambda_inits)?;
         }
+        Ok(())
     }
 
     fn set_current_init(&mut self, init: Option<usize>) {
@@ -272,7 +287,7 @@ mod tests {
     fn marked_in(src: &str, prelude: bool) -> Vec<(String, bool)> {
         let exprs = Parser::parse_from_str(src).unwrap();
         let mut ir = lower_toplevel(&exprs[0], prelude).unwrap();
-        mark_boxed(&mut ir);
+        mark_boxed(&mut ir).unwrap();
         let mut out = Vec::new();
         collect(&ir, &mut out);
         out
@@ -343,6 +358,22 @@ mod tests {
             .filter_map(|(name, boxed)| boxed.then_some(name))
             .collect();
         assert_eq!(boxed, ["x"]);
+    }
+
+    /// A broken invariant of the pass is an internal compile error, not a silent "box
+    /// nothing".
+    #[test]
+    fn a_broken_invariant_is_an_internal_error() {
+        assert!(matches!(
+            Marker::default().pop(),
+            Err(CompileError::Internal { .. })
+        ));
+        let mut group = Group::new(2);
+        group.captured_by[0][1] = true;
+        assert!(matches!(
+            group.captured_early(1, &[true]),
+            Err(CompileError::Internal { .. })
+        ));
     }
 
     /// Name resolution is lexical: an assignment marks the innermost binding of its name

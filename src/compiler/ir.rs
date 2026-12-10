@@ -549,6 +549,7 @@ impl Lowerer {
             rest_temp.first().cloned(),
             body,
             span,
+            Some("define-values"),
         ))
     }
 
@@ -715,7 +716,14 @@ impl Lowerer {
                         list
                     }
                 };
-                Ok(values_call(init, formals, rest, vec![list], span))
+                Ok(values_call(
+                    init,
+                    formals,
+                    rest,
+                    vec![list],
+                    span,
+                    Some("define-values"),
+                ))
             }
             DefBody::ListPick { list, index, tail } => {
                 let mut path = Ir::Var(list, span);
@@ -1251,7 +1259,7 @@ impl Lowerer {
                     body: vec![ir],
                     span: stage_span,
                 },
-                _ => values_call(init, params, rest, vec![ir], stage_span),
+                _ => values_call(init, params, rest, vec![ir], stage_span, Some("let-values")),
             };
         }
         Ok(ir)
@@ -1287,6 +1295,7 @@ impl Lowerer {
                 first.rest.clone(),
                 vec![inner],
                 first.span,
+                Some("let*-values"),
             ),
         })
     }
@@ -1384,6 +1393,7 @@ impl Lowerer {
                 Some(args),
                 vec![call(local(&guard_k), vec![deliver], span)],
                 span,
+                None,
             ),
             span,
         );
@@ -2164,16 +2174,25 @@ fn values_binding<'a>(
 }
 
 /// `(call-with-values (lambda () init) (lambda (params... . rest) body...))`. The head is
-/// the reserved alias, so a user redefinition of `call-with-values` cannot reach it.
+/// the reserved alias, so a user redefinition of `call-with-values` cannot reach it. The
+/// consumer is named `form` when the call stands for a source form, so a count mismatch
+/// is reported against that form.
 fn values_call(
     init: Ir,
     params: Vec<String>,
     rest: Option<String>,
     body: Vec<Ir>,
     span: Span,
+    form: Option<&'static str>,
 ) -> Ir {
     let producer = Ir::Lambda(IrLambda::new(None, Vec::new(), None, vec![init], span));
-    let consumer = Ir::Lambda(IrLambda::new(None, params, rest, body, span));
+    let consumer = Ir::Lambda(IrLambda::new(
+        form.map(str::to_string),
+        params,
+        rest,
+        body,
+        span,
+    ));
     Ir::Call {
         head: Box::new(Ir::Var(alias("call-with-values"), span)),
         args: vec![producer, consumer],

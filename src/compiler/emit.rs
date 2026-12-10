@@ -52,7 +52,7 @@ pub(crate) fn compile_expr(
     prelude: bool,
 ) -> Result<Rc<Proto>, CompileError> {
     let mut ir = lower_toplevel(expr, prelude)?;
-    mark_boxed(&mut ir);
+    mark_boxed(&mut ir)?;
     let mut c = Compiler {
         heap,
         globals,

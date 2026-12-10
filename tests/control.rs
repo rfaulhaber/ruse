@@ -313,6 +313,33 @@ fn the_let_values_family_binds_every_formals_shape() {
     ));
 }
 
+/// The consumer a values-binding form lowers to is named after the form, so a count
+/// mismatch reads as the form's own error and not an anonymous procedure's.
+#[test]
+fn a_values_count_mismatch_names_the_form() {
+    let mut vm = vm();
+    for (src, want) in [
+        (
+            "(let-values (((a b) (values 1 2 3))) a)",
+            "let-values: expected 2 argument(s), got 3",
+        ),
+        (
+            "(let*-values (((a b) (values 1))) a)",
+            "let*-values: expected 2 argument(s), got 1",
+        ),
+        (
+            "(define-values (p q) (values 1 2 3))",
+            "define-values: expected 2 argument(s), got 3",
+        ),
+        (
+            "(let () (define-values (p q) (values 1)) p)",
+            "define-values: expected 2 argument(s), got 1",
+        ),
+    ] {
+        assert_eq!(vm_kind(&eval_err(&mut vm, src)).to_string(), want, "{src}");
+    }
+}
+
 #[test]
 fn the_let_values_family_is_proof_against_user_redefinitions() {
     let mut vm = vm();
