@@ -1039,6 +1039,9 @@ fn guard_selects_a_clause_or_reraises() {
         ),
         ("(guard (e (else 'other)) (raise 1))", "other"),
         ("(guard (e (#f 'no)) 'fine)", "fine"),
+        ("(guard (e) 7)", "7"),
+        // A lexical binding of the keyword shadows the form.
+        ("((lambda (guard) (guard 1 2)) +)", "3"),
         (
             "(call-with-values (lambda () (guard (e (#t 0)) (values 1 2))) list)",
             "(1 2)",
@@ -1067,6 +1070,23 @@ fn guard_selects_a_clause_or_reraises() {
     }
     let e = eval_err(&mut vm, "(guard (e ((string? e) 'no)) (raise 42))");
     assert_eq!(e.to_string(), "uncaught exception: 42");
+    let e = eval_err(&mut vm, "(guard (e) (raise 'x))");
+    assert_eq!(e.to_string(), "uncaught exception: x");
+}
+
+#[test]
+fn a_guard_that_declines_leaves_and_reenters_the_body_extent() {
+    let mut vm = vm();
+    eval(&mut vm, NOTE);
+    // Deciding that no clause matches leaves the body's extent, and the re-raise re-enters it.
+    assert_eq!(
+        show(
+            &mut vm,
+            "(with-exception-handler (lambda (e) 10) (lambda () (guard (e ((string? e) 'no)) (dynamic-wind (lambda () (note 'in)) (lambda () (+ 1 (raise-continuable 5))) (lambda () (note 'out))))))"
+        ),
+        "11"
+    );
+    assert_eq!(show(&mut vm, "(reverse log)"), "(in out in out)");
 }
 
 #[test]
@@ -1088,6 +1108,11 @@ fn a_malformed_guard_is_refused_at_compile_time() {
             "{src}"
         );
     }
+    // A malformed clause is reported as the guard's, not as a `cond`'s.
+    assert!(matches!(
+        eval_err(&mut vm, "(guard (e (else 1) (#t 2)) 3)"),
+        RuseError::Compile(ruse::CompileError::BadSyntax { form: "guard", .. })
+    ));
 }
 
 #[test]
@@ -1183,7 +1208,7 @@ fn stack_overflow_is_catchable() {
     // A closure made in a discarded frame still reads its captured variable.
     eval(
         &mut vm,
-        "(define saved #f) (define (mk x) (set! saved (lambda () x)) (runaway 0))",
+        "(define saved #f) (define (mk x) (set! saved (lambda () x)) (+ 1 (runaway 0)))",
     );
     assert_eq!(show(&mut vm, "(guard (e (#t (saved))) (mk 42))"), "42");
 }
@@ -1250,4 +1275,159 @@ fn ruse_faults_are_never_offered_and_unwinding_runs_without_dead_handlers() {
     );
     assert!(matches!(vm_kind(&e), VmErrorKind::Internal { .. }));
     assert_eq!(show(&mut vm, "log"), "(cleanup-caught)");
+}
+
+#[test]
+fn parameters_bind_convert_and_restore() {
+    let mut vm = vm();
+    eval(&mut vm, NOTE);
+    eval(&mut vm, "(define p (make-parameter 10))");
+    eval(
+        &mut vm,
+        "(define q (make-parameter 5 (lambda (x) (* x 2))))",
+    );
+    eval(
+        &mut vm,
+        "(define radix (make-parameter 10 (lambda (x) (if (and (exact-integer? x) (<= 2 x 16)) x (error \"invalid radix\")))))",
+    );
+    eval(&mut vm, "(define (f n) (number->string n (radix)))");
+    for (src, want) in [
+        ("(p)", "10"),
+        ("(parameterize ((p 20)) (p))", "20"),
+        ("(p)", "10"),
+        // The converter sees the initial value and each new value, never a restored one.
+        ("(list (q) (parameterize ((q 3)) (q)) (q))", "(10 6 10)"),
+        (
+            "(list (f 12) (parameterize ((radix 2)) (f 12)) (f 12))",
+            "(\"12\" \"1100\" \"12\")",
+        ),
+        // Every value is computed before any parameter changes.
+        ("(parameterize ((p 1) (q (p))) (list (p) (q)))", "(1 20)"),
+        ("(parameterize () 'empty)", "empty"),
+        // Escaping and re-entering a body swaps the binding each way.
+        (
+            "(define k #f) (define n 0) (define (run) (parameterize ((p 2)) (call/cc (lambda (c) (set! k c))) (note (p))) (note (p)) (set! n (+ n 1)) (if (< n 2) (k #f)) (reverse log)) (run)",
+            "(2 10 2 10)",
+        ),
+    ] {
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
+    // A body that fails restores its parameter before the next evaluation.
+    eval_err(&mut vm, "(parameterize ((p 99)) (car '()))");
+    assert_eq!(show(&mut vm, "(p)"), "10");
+    assert!(
+        eval_err(&mut vm, "(parameterize ((radix 99)) (f 12))")
+            .to_string()
+            .contains("invalid radix")
+    );
+    assert_eq!(show(&mut vm, "(radix)"), "10");
+}
+
+#[test]
+fn a_parameter_is_restored_at_every_escape_depth() {
+    let mut vm = vm();
+    vm.set_frame_limit(60);
+    eval(&mut vm, "(define p (make-parameter 'outer))");
+    eval(
+        &mut vm,
+        "(define (down n k) (if (= n 0) (k 'escaped) (+ 1 (down (- n 1) k))))",
+    );
+    for depth in 0..80 {
+        let got = show(
+            &mut vm,
+            &format!(
+                "(guard (e (#t 'overflow)) (call/cc (lambda (k) (parameterize ((p 'inner)) (down {depth} k)))))"
+            ),
+        );
+        assert!(
+            got == "escaped" || got == "overflow",
+            "depth {depth}: {got}"
+        );
+        assert_eq!(show(&mut vm, "(p)"), "outer", "depth {depth}");
+    }
+}
+
+#[test]
+fn user_redefinitions_do_not_reach_the_prelude_or_the_derived_forms() {
+    let mut vm = vm();
+    eval(&mut vm, "(define p (make-parameter 1))");
+    eval(
+        &mut vm,
+        "(define real-values values) (define real-raise raise) (define real-wind dynamic-wind)",
+    );
+    for name in [
+        "apply",
+        "call-with-values",
+        "values",
+        "call/cc",
+        "call-with-current-continuation",
+        "raise",
+        "raise-continuable",
+        "with-exception-handler",
+        "dynamic-wind",
+        "error",
+        "map",
+        "length",
+        "reverse",
+        "list",
+        "car",
+        "cdr",
+        "cadr",
+        "cddr",
+    ] {
+        eval(&mut vm, &format!("(define ({name} . a) 'hijacked)"));
+    }
+    for (src, want) in [
+        ("(let-values (((a b) (real-values 1 2))) (+ a b))", "3"),
+        (
+            "(let () (define-values (x y . z) (real-values 1 2 3)) (+ x y))",
+            "3",
+        ),
+        ("(guard (e (#t (+ e 1))) (real-raise 41))", "42"),
+        (
+            "(guard (e ((string? e) 'no)) (real-values 1 2) 'body)",
+            "body",
+        ),
+        ("(parameterize ((p 2)) (p))", "2"),
+        (
+            "(real-wind (lambda () #f) (lambda () 'body) (lambda () #f))",
+            "body",
+        ),
+        ("(p)", "1"),
+    ] {
+        assert_eq!(show(&mut vm, src), want, "{src}");
+    }
+}
+
+#[test]
+fn a_malformed_parameterize_is_refused_at_compile_time() {
+    let mut vm = vm();
+    for src in [
+        "(parameterize)",
+        "(parameterize p 1)",
+        "(parameterize ((p 1)))",
+        "(parameterize (p) 1)",
+        "(parameterize ((p)) 1)",
+        "(parameterize ((p 1 2)) 3)",
+    ] {
+        assert!(
+            matches!(
+                eval_err(&mut vm, src),
+                RuseError::Compile(ruse::CompileError::BadSyntax {
+                    form: "parameterize",
+                    ..
+                })
+            ),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_lexical_binding_shadows_parameterize() {
+    let mut vm = vm();
+    assert_eq!(
+        show(&mut vm, "((lambda (parameterize) (parameterize 1 2)) +)"),
+        "3"
+    );
 }

@@ -8,15 +8,15 @@
 //! The core forms are `quote`, `if`, `define`, `set!`, `lambda`, `begin`, `let` and
 //! `letrec`/`letrec*`; everything else the M4 slice accepts — `and`, `or`, `when`,
 //! `unless`, `cond`, `case`, `let*`, named `let`, `do`, `let-values`/`let*-values`,
-//! `define-values`, `guard`, `quasiquote` — is *derived*: lowered by construction into the
-//! core IR, exactly the desugarings R7RS §7.3 writes as macros. M8 re-expresses these as
-//! a bootstrap `syntax-rules` prelude; until then two hygiene limits are accepted: the
-//! generated calls to `cons`/`append`/`list`/`eqv?` resolve like ordinary code (a user
-//! rebinding of those names leaks into `quasiquote` and `case`), and `else`/`=>` are
-//! matched literally when not lexically bound. Every R7RS keyword of a later milestone
-//! is *recognized* and refused with the milestone that will implement it, which reads
-//! far better than the unbound-variable error the same head would otherwise produce at
-//! runtime.
+//! `define-values`, `guard`, `parameterize`, `quasiquote` — is *derived*: lowered by
+//! construction into the core IR, exactly the desugarings R7RS §7.3 writes as macros. M8
+//! re-expresses these as a bootstrap `syntax-rules` prelude; until then two hygiene limits
+//! are accepted: the generated calls to `cons`/`append`/`list`/`eqv?` resolve like
+//! ordinary code (a user rebinding of those names leaks into `quasiquote` and `case`),
+//! and `else`/`=>` are matched literally when not lexically bound. Every R7RS keyword of
+//! a later milestone is *recognized* and refused with the milestone that will implement
+//! it, which reads far better than the unbound-variable error the same head would
+//! otherwise produce at runtime.
 
 use crate::ast::Expr;
 use crate::span::Span;
@@ -186,7 +186,6 @@ impl Ir {
 /// Keywords the compiler knows it does not compile yet, and when it will.
 fn unsupported_milestone(name: &str) -> Option<&'static str> {
     Some(match name {
-        "parameterize" => "M7",
         "define-syntax" | "let-syntax" | "letrec-syntax" | "syntax-rules"
         | "define-record-type" | "import" | "include" | "include-ci" | "cond-expand" => "M8",
         "delay" | "delay-force" | "case-lambda" => "M9",
@@ -386,6 +385,7 @@ impl Lowerer {
                 "let-values" => return self.let_values(elems, span, false),
                 "let*-values" => return self.let_values(elems, span, true),
                 "guard" => return self.guard(elems, span),
+                "parameterize" => return self.parameterize(elems, span),
                 "quasiquote" => return self.quasiquote_form(elems, span),
                 "unquote" | "unquote-splicing" => {
                     return Err(CompileError::BadSyntax {
@@ -1336,8 +1336,9 @@ impl Lowerer {
             )],
             span,
         );
-        let selected =
-            self.with_scope(vec![var.clone()], |me| me.cond_clauses(clauses, reraise))?;
+        let selected = self.with_scope(vec![var.clone()], |me| {
+            me.cond_clauses(clauses, reraise, "guard")
+        })?;
         let clause_body = Ir::Let {
             bindings: vec![IrBinding::new(var.clone(), local(&condition))],
             body: vec![selected],
@@ -1400,6 +1401,112 @@ impl Lowerer {
             Vec::new(),
             span,
         ))
+    }
+
+    // ------------------------------------------------------------ parameterize
+
+    /// `parameterize` over the prelude's `dynamic-wind`. Every parameter, old value and
+    /// converted new value is computed before any parameter changes; the before thunk then
+    /// installs the new values and the after thunk puts the old ones back, so escaping and
+    /// re-entering the body swaps the binding each way. A parameter object is driven only
+    /// through the prelude's two private keys, never through anything the user can name.
+    fn parameterize(&mut self, elems: &[Expr], span: Span) -> Result<Ir, CompileError> {
+        let shape = || CompileError::BadSyntax {
+            form: "parameterize",
+            detail: "expected (parameterize ((param value)...) body...)".to_string(),
+            span: ss(span),
+        };
+        let [_, Expr::List(binding_forms, _), body @ ..] = elems else {
+            return Err(shape());
+        };
+        if body.is_empty() {
+            return Err(shape());
+        }
+        let local = |name: &str| Ir::Var(name.to_string(), span);
+
+        let mut params = Vec::with_capacity(binding_forms.len());
+        let mut olds = Vec::with_capacity(binding_forms.len());
+        let mut news = Vec::with_capacity(binding_forms.len());
+        let mut param_bindings = Vec::with_capacity(binding_forms.len());
+        let mut old_bindings = Vec::with_capacity(binding_forms.len());
+        let mut new_bindings = Vec::with_capacity(binding_forms.len());
+        for form in binding_forms {
+            let Expr::List(pair, pspan) = form else {
+                return Err(CompileError::BadSyntax {
+                    form: "parameterize",
+                    detail: "each binding must be (param value)".to_string(),
+                    span: ss(form.span()),
+                });
+            };
+            let [param, value] = pair.as_slice() else {
+                return Err(CompileError::BadSyntax {
+                    form: "parameterize",
+                    detail: "each binding must be (param value)".to_string(),
+                    span: ss(*pspan),
+                });
+            };
+            let p = self.gensym("param");
+            let old = self.gensym("old");
+            let new = self.gensym("new");
+            param_bindings.push(IrBinding::new(p.clone(), self.form(param, false)?));
+            old_bindings.push(IrBinding::new(
+                old.clone(),
+                call(local(&p), Vec::new(), span),
+            ));
+            let convert = call(
+                local(&p),
+                vec![Ir::Var(alias("%param-convert"), span)],
+                span,
+            );
+            new_bindings.push(IrBinding::new(
+                new.clone(),
+                call(convert, vec![self.form(value, false)?], span),
+            ));
+            params.push(p);
+            olds.push(old);
+            news.push(new);
+        }
+
+        // `(lambda () (p %param-set v) ...)`, one call per parameter.
+        let rebind = |values: &[String]| {
+            let sets = params
+                .iter()
+                .zip(values)
+                .map(|(p, v)| {
+                    call(
+                        local(p),
+                        vec![Ir::Var(alias("%param-set"), span), local(v)],
+                        span,
+                    )
+                })
+                .collect();
+            lambda_of(Vec::new(), Ir::Begin { body: sets, span }, span)
+        };
+        let before = rebind(&news);
+        let after = rebind(&olds);
+        let thunk = lambda_of(
+            Vec::new(),
+            Ir::Begin {
+                body: self.body_ir(body, span)?,
+                span,
+            },
+            span,
+        );
+        let wind = call(
+            Ir::Var(alias("dynamic-wind"), span),
+            vec![before, thunk, after],
+            span,
+        );
+        old_bindings.extend(new_bindings);
+        Ok(Ir::Let {
+            bindings: param_bindings,
+            body: vec![Ir::Let {
+                bindings: old_bindings,
+                body: vec![wind],
+                span,
+            }],
+            span,
+        })
     }
 
     // ------------------------------------------------------------ conditionals
@@ -1497,18 +1604,24 @@ impl Lowerer {
             body: Vec::new(),
             span,
         };
-        self.cond_clauses(&elems[1..], exhausted)
+        self.cond_clauses(&elems[1..], exhausted, "cond")
     }
 
     /// The clause chain of `cond` and `guard`. `exhausted` is what the chain evaluates to
     /// when no clause matches; an `else` clause makes it unreachable, so it is dropped.
-    fn cond_clauses(&mut self, clauses: &[Expr], exhausted: Ir) -> Result<Ir, CompileError> {
+    /// `form` is the keyword a malformed clause is reported against.
+    fn cond_clauses(
+        &mut self,
+        clauses: &[Expr],
+        exhausted: Ir,
+        form: &'static str,
+    ) -> Result<Ir, CompileError> {
         let Some((clause, rest)) = clauses.split_first() else {
             return Ok(exhausted);
         };
         let Expr::List(parts, cspan) = clause else {
             return Err(CompileError::BadSyntax {
-                form: "cond",
+                form,
                 detail: "each clause must be (test expr...)".to_string(),
                 span: ss(clause.span()),
             });
@@ -1518,14 +1631,14 @@ impl Lowerer {
         {
             if !rest.is_empty() {
                 return Err(CompileError::BadSyntax {
-                    form: "cond",
+                    form,
                     detail: "else must be the last clause".to_string(),
                     span: ss(*cspan),
                 });
             }
             if parts.len() < 2 {
                 return Err(CompileError::BadSyntax {
-                    form: "cond",
+                    form,
                     detail: "an else clause needs at least one expression".to_string(),
                     span: ss(*cspan),
                 });
@@ -1537,7 +1650,7 @@ impl Lowerer {
         }
         match parts.as_slice() {
             [] => Err(CompileError::BadSyntax {
-                form: "cond",
+                form,
                 detail: "a clause may not be empty".to_string(),
                 span: ss(*cspan),
             }),
@@ -1545,7 +1658,7 @@ impl Lowerer {
             [test] => {
                 let t = self.gensym("cond");
                 let test = self.form(test, false)?;
-                let rest = self.cond_clauses(rest, exhausted)?;
+                let rest = self.cond_clauses(rest, exhausted, form)?;
                 Ok(Ir::Let {
                     bindings: vec![IrBinding::new(t.clone(), test)],
                     body: vec![Ir::If {
@@ -1561,7 +1674,7 @@ impl Lowerer {
                 let t = self.gensym("cond");
                 let test = self.form(test, false)?;
                 let recv = self.form(recv, false)?;
-                let rest = self.cond_clauses(rest, exhausted)?;
+                let rest = self.cond_clauses(rest, exhausted, form)?;
                 Ok(Ir::Let {
                     bindings: vec![IrBinding::new(t.clone(), test)],
                     body: vec![Ir::If {
@@ -1583,7 +1696,7 @@ impl Lowerer {
                     body: self.sequence(seq)?,
                     span: *cspan,
                 }),
-                els: Some(Box::new(self.cond_clauses(rest, exhausted)?)),
+                els: Some(Box::new(self.cond_clauses(rest, exhausted, form)?)),
                 span: *cspan,
             }),
         }

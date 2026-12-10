@@ -261,20 +261,20 @@ fn runtime_errors_are_typed_and_carry_spans() {
 fn compile_errors_name_their_milestone() {
     let mut vm = vm();
 
-    let err = eval_err(&mut vm, "(parameterize ((p 1)) 2)");
-    assert!(matches!(
-        err,
-        RuseError::Compile(ruse::CompileError::Unsupported {
-            milestone: "M7",
-            ..
-        })
-    ));
-
     let err = eval_err(&mut vm, "(define-syntax foo (syntax-rules () ((_) 1)))");
     assert!(matches!(
         err,
         RuseError::Compile(ruse::CompileError::Unsupported {
             milestone: "M8",
+            ..
+        })
+    ));
+
+    let err = eval_err(&mut vm, "(delay 1)");
+    assert!(matches!(
+        err,
+        RuseError::Compile(ruse::CompileError::Unsupported {
+            milestone: "M9",
             ..
         })
     ));

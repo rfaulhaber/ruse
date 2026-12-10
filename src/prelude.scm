@@ -172,3 +172,19 @@
 
 (define (error message . irritants)
   (raise (%make-error-object message irritants)))
+
+;; Two objects no program can name: what a parameter is called with to set it, and to fetch
+;; its converter. Only `parameterize`'s lowering reaches them.
+(define %param-set (list 'set))
+(define %param-convert (list 'convert))
+
+;; The converter runs on the initial value and on each value `parameterize` binds, never on
+;; one it restores.
+(define (make-parameter init . o)
+  (let* ((converter (if (pair? o) (car o) (lambda (x) x)))
+         (value (converter init)))
+    (lambda args
+      (cond ((null? args) value)
+            ((eq? (car args) %param-set) (set! value (cadr args)))
+            ((eq? (car args) %param-convert) converter)
+            (else (error "bad parameter syntax"))))))

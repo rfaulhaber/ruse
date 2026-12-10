@@ -96,6 +96,7 @@ const SNIPPETS: &[(&str, &str)] = &[
         "guard_one_clause",
         "(guard (e ((symbol? e) 'sym)) (raise 'boom))",
     ),
+    ("parameterize_one", "(parameterize ((p 1)) (p))"),
 ];
 
 fn compile_text(vm: &mut Vm, src: &str) -> String {
